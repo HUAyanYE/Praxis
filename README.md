@@ -51,3 +51,4 @@
 | [02-memory-and-log.md](docs/02-memory-and-log.md) | 流式记忆与 Log 引擎：无会话连续流 × 隐式 Epoch 轮换、分片 JSONL + ULID + Trust 分级、Log→L1 增量投影算子与双轨校准 |
 | [03-harness-and-workers.md](docs/03-harness-and-workers.md) | 微内核与执行契约：Harness 六大子系统、Skill × 确定性脚本边界、双态 Ephemeral Worker、极简双线熔断与瓶颈诊断、个人回归 Eval |
 | [04-roadmap-and-tradeoffs.md](docs/04-roadmap-and-tradeoffs.md) | 工程落地方针：内核自建 vs 基建借壳、现代 Python 技术栈选型、三阶段演进路线与待解硬骨头清单 |
+| [05-implementation-plan.md](docs/05-implementation-plan.md) | 工程落地施工图：本地三域物理布局、源码模块边界、M1~M5 分阶段里程碑验收标准与 Windows 本地避坑清单 |
