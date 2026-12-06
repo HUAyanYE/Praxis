@@ -52,3 +52,4 @@
 | [03-harness-and-workers.md](docs/03-harness-and-workers.md) | 微内核与执行契约：Harness 六大子系统、Skill × 确定性脚本边界、双态 Ephemeral Worker、极简双线熔断与瓶颈诊断、个人回归 Eval |
 | [04-roadmap-and-tradeoffs.md](docs/04-roadmap-and-tradeoffs.md) | 工程落地方针：内核自建 vs 基建借壳、现代 Python 技术栈选型、三阶段演进路线与待解硬骨头清单 |
 | [05-implementation-plan.md](docs/05-implementation-plan.md) | 工程落地施工图：本地三域物理布局、源码模块边界、M1~M5 分阶段里程碑验收标准与 Windows 本地避坑清单 |
+| [M1-M2-spec.md](docs/specs/M1-M2-spec.md) | M1 & M2 详细工程规格书：MiMo 接入、5 字段 LogEvent、FTS5 (`trigram`)、只读 WikiReader、原生异步 Projector/Reducer、`praxis` 交互主入口与 20 项测试矩阵 |

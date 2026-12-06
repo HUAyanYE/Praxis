@@ -24,31 +24,18 @@ Praxis 的核心瓶颈在 LLM 网络 RTT 与下层外部 CLI 执行，而非本�
 | **本地存储与索引** | **纯文本 `JSONL`/`MD` + 标准库 `sqlite3` (FTS5)** | 零外部数据库依赖；`.cache/index.sqlite` 随时删、1 秒从纯文本全量重建 |
 | **有序全局 ID** | **`python-ulid`** | 跨设备离线追加 `PersonalLog` 零冲突按时间排序 |
 | **CLI 与前台直连** | **`typer`** + **`rich`** | 阶段 1 CLI 子命令极简清晰；审批门高亮展示 Diff 与 `tainted` 红标；前台 `interactive_attached` 直接继承宿主机终端 stdio，**绝不自造脆弱的跨平台 PTY 模拟层** |
-| **调度与异步** | **阶段 1：OS 原生定时任务；阶段 2：`asyncio`** | 阶段 1 不提前写守护进程；阶段 2 再基于标准库 `asyncio` 抽离极薄事件循环 |
+| **调度与异步** | **原生 `asyncio`（`httpx.AsyncClient`）+ OS 定时任务** | 核心 IO 与调度接口从 M2 起原生写 `async def`，CLI 层仅用 `asyncio.run()` 包装，M4/M5 接入并发 Worker 与守护进程时零翻修 |
 | **协议与质量基线** | **官方 `mcp` SDK（按需）+ `ruff` + `pytest`** | `pytest` 直接同时承载代码单测与 Tier 1 确定性回归 Eval |
 
 ---
 
-## 3. 痛点驱动的三阶段演进路线（反过度设计）
+## 3. 零过渡包袱的渐进演进路线（单包增量生长）
 
-严禁在真实痛点未充分暴露前立项编写庞大的常驻守护进程框架，按三阶段自然生长：
+严禁在早期阶段为了“先跑起来”而编写后期必然废弃的过渡字段、手工脚手架或散装临时脚本。Praxis 从 M1 第一天起即按单一 `src/praxis/` 干净微内核包结构，沿 M1 → M5 逐块交付永久模块（详细拆分与验收标准见 [05-implementation-plan.md](05-implementation-plan.md)）：
 
-### 阶段 0：零自研代码，跑通主权资产与工作流（当前阶段）
-- **核心动作**：用现成强 CLI / IDE Harness 直接对接 `PersonalWiki`，建立日常记录外部 `PersonalLog` 的最简习惯；
-- **验收标准**：通过 2~4 周真实工作与学习（主业研发、考研、硬件/开源项目），用体感暴露出排名前三的真实摩擦点（而非凭空臆测需求）。
-
-### 阶段 1：痛点驱动的独立确定性小脚本
-- **核心动作**：针对真实高频痛点编写互不耦合的极轻 CLI 脚本（例如：
-  1. `praxis-log`：零摩擦往 `events/YYYY-MM.jsonl` 追加带 ULID 与 `trust` 信封的事件；
-  2. `praxis-project`：读取增量 JSONL，调用轻量模型产出 `Delta Ops` 并由确定性 Reducer 更新 `L1 active-state.yaml`；
-  3. `praxis-distill`：周末扫描 `distill_candidates`、近期 Log 与 `telemetry/runs.jsonl` 异常慢任务，生成 `PersonalWiki` 增改草案与周度瓶颈诊断；
-  4. `praxis-pack`：按任务场景将 `Role + 00-Me + L1 + 相关 Topic` 装配为最小上下文包喂给外部专业 Coding/Research CLI；
-  5. `praxis-eval`：基于 `evals/cases/` 跑 Tier 1 确定性断言与 Tier 2 锚定盲测，支撑 Prompt 删减实验）。
-- **设计纪律**：每个脚本独立可测、随时可弃、零常驻框架包袱。
-
-### 阶段 2：自然涌现极薄微内核（Praxis Micro-Kernel）
-- **触发条件**：当阶段 1 沉淀出 3~5 个高频刚需脚本，且它们开始共享同一套状态读取、游标管理、Worker 派发与审批门骨架时；
-- **核心动作**：将公共骨架抽离为干净的微内核守护进程（含流式 Epoch 轮换、异步事件总线、极简双线熔断与轻量可观测 Trace），同步打磨为边界清晰、文档完备、面向开发者社区的开源项目。
+- **阶段 0（设计定型）**：确定主权资产边界（`PersonalWiki` + `PersonalLog`）与核心架构规格，不做空壳代码；
+- **阶段 1（M1~M4，CLI 驱动的永久模块增量生长）**：依次交付永久内核模块——数据契约与 `PersonalLog` WAL（M1）→ 原生 `async` 投影与确定性 Reducer（M2）→ 主进程确定性审批门、内部上下文装配与离线蒸馏（M3）→ 双态 `Ephemeral Worker`、四级沙箱与极简双线熔断（M4）；每一步均零过渡债、可独立验收；
+- **阶段 2（M5，个人回归护城河与按需常驻化）**：补齐 `praxis eval` 个人消融评测引擎；待 M1~M4 在真实工作流中充分验证后，直接把已有的原生 `async` 永久模块挂入 `asyncio` 无会话常驻守护进程，无需推倒重写核心逻辑。
 
 ---
 

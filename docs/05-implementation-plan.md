@@ -44,11 +44,12 @@ D:\LocalRepository\Praxis\
 ├── pyproject.toml                # uv 管理；暴露统一 CLI 入口 `praxis`
 ├── src/praxis/
 │   ├── __init__.py
-│   ├── cli.py                    # Typer 命令行总入口（薄路由层，不含业务逻辑）
+│   ├── cli.py                    # Typer 命令行总入口（薄路由层，无子命令直进 chat.py）
+│   ├── chat.py                   # 永久交互式连续流主入口（M2 只读版，M3/M4 增量挂载审批与 Worker）
 │   ├── config.py                 # 配置加载与路径校验（Pydantic Settings）
 │   ├── schemas/                  # 【唯一契约定义层：全纯 Pydantic v2，零 IO】
-│   │   ├── log.py                # LogEvent (ULID / kind / trust / scope / payload)
-│   │   ├── state.py              # ActiveStateL1 (4 槽位 + 硬上限 + TTL) & DeltaOp 联合类型
+│   │   ├── log.py                # LogEvent (ULID / ts / kind / trust / payload，5 永久字段)
+│   │   ├── state.py              # ActiveStateL1 (4 正交槽位 + TTL/时间收敛) & DeltaOp 联合类型
 │   │   ├── worker.py             # WorkerInvocation / WorkerReturn / SandboxProfile / Budget
 │   │   ├── approval.py           # ApprovalTicket (payload_hash / expires_at / tainted)
 │   │   └── telemetry.py          # RunMetric (active_sec / cost_usd / est_tier / outcome)
@@ -58,7 +59,7 @@ D:\LocalRepository\Praxis\
 │   │   ├── state_store.py        # active-state.yaml 原子读写与文件锁
 │   │   └── wiki_reader.py        # PersonalWiki 只读两级寻址（AGENTS.md → _index.md → 笔记）
 │   ├── llm/                      # 【极薄模型适配层，≤ 150 行，绝不引重框架】
-│   │   └── client.py             # OpenAI 兼容 httpx 封装（支持结构化 JSON 输出与原始报文透传）
+│   │   └── client.py             # OpenAI 兼容 httpx.AsyncClient 原生异步薄封装（≤ 150 行）
 │   ├── memory/                   # 【记忆代谢核心】
 │   │   ├── reducer.py            # ★ 纯确定性 Reducer：证据校验、按 ID 合并、TTL GC、上限保护
 │   │   ├── projector.py          # Log → L1 增量投影（LLM 提取 Delta Ops + Reducer）与全量重放
@@ -101,60 +102,60 @@ flowchart LR
 
 ---
 
-### Milestone 1：数据契约基座 + `PersonalLog` 流水引擎（纯确定性，0 LLM）
+### Milestone 1：数据契约基座 + `PersonalLog` 流水引擎 + 只读 `WikiReader`（纯确定性，0 LLM）
 
-**目标**：把个人事件事实源（WAL）和强类型 Schema 彻底焊死，确保当天就能在日常工作里零摩擦记录流水。
+**目标**：把个人事件事实源（WAL）、强类型 Schema 与 `PersonalWiki` 只读白名单层彻底焊死，当天即可零摩擦记流水。
 
 **施工清单**：
 1. 用 `uv init` 初始化 `pyproject.toml`，锁定 `pydantic`, `pyyaml`, `typer`, `rich`, `python-ulid`, `httpx`, `ruff`, `pyright`, `pytest`；
 2. 实现 `schemas/` 全部 5 份 Pydantic v2 模型（含不可变字段校验、信任枚举 `owner | derived | external_untrusted`）；
 3. 初始化独立目录 `E:\Wiki-Base\PersonalLog`（含 `.gitignore` 忽略 `.cache/` 并 `git init`）；
-4. 实现 `storage/log_store.py` 与 `storage/index_db.py`，暴露首批 CLI 命令：
-   - `praxis log "随手记内容" --scope praxis`（自动生成 ULID、打包 `trust: owner` 信封并 O(1) 追加至 `events/YYYY-MM.jsonl`）；
+4. 实现 `storage/log_store.py`、`storage/index_db.py` 与 `storage/wiki_reader.py`（前移交付 Tier 0 `tool_readonly` 路径白名单封装），暴露首批 CLI 命令：
+   - `praxis log "随手记内容"`（零手工分类标签，自动生成 ULID、打包 5 字段 `trust: owner` 信封并 O(1) 追加至 `events/YYYY-MM.jsonl`）；
    - `praxis index rebuild`（从全部 `events/*.jsonl` 1 秒重建 `.cache/index.sqlite` FTS5 索引）；
    - `praxis search "关键词" --days 30`（按时间衰减权重排序返回匹配流水）。
 
 **验收标准（DoD）**：
 - `pyright` 与 `ruff` 零警告；
-- `pytest` 覆盖：跨月分片追加、ULID 单调有序、删掉 `.cache/index.sqlite` 后全量重建 100% 一致、按 `cursor` 断点增量读取幂等。
+- `pytest` 覆盖：跨月分片追加、ULID 单调有序、删掉 `.cache/index.sqlite` 后全量重建 100% 一致、按 `cursor` 断点增量读取幂等、`wiki_reader` 路径穿越拦截。
 
 ---
 
-### Milestone 2：`Log → L1` 增量投影算子与确定性 Reducer
+### Milestone 2：`Log → L1` 投影算子 + `praxis` 只读交互主入口（提前进入日常可用态！）
 
-**目标**：跑通无漂移的 `L1` 实时状态黑板，并用纯代码护城河杜绝“丢状态、幻觉溯源、状态膨胀”。
+**目标**：跑通无漂移的 `L1` 实时状态黑板，并提前交付无参数 `praxis` 交互式连续流入口（读通 `00-Me + PersonalWiki + PersonalLog + L1`，退出自动结算更新 `L1`），原生采用 `async/await` 零后期翻修债。
 
 **施工清单**：
-1. 实现 `llm/client.py`（≤ 150 行薄 `httpx` 客户端，支持 OpenAI 兼容协议与严格 Structured Output JSON 解析）；
+1. 实现 `llm/client.py`（≤ 150 行薄 `httpx.AsyncClient` 原生异步客户端，支持 `complete_json` 与 `chat_turn` 工具调用）；
 2. 实现 `memory/reducer.py`（纯函数、无 IO、100% 单测覆盖）：
    - 校验每条 `DeltaOp` 引用的 `source_log_id` 必在输入微批内；
    - 按 `id` 字段级局部合并（绝不误删未提及线程）；
-   - 执行确定性 TTL 驱逐（清理过期 `transient_constraints`；超 14 天未 `TOUCH` 的线程移出并生成 `system_audit` 事件）；
-   - 硬上限保护（`active_threads ≤ 7`、`pending_loops ≤ 5`、`open_questions ≤ 5`）；
+   - 执行确定性 TTL 驱逐（清理过期 `transient_constraints`；超 14 天未 `TOUCH` 的线程与问题移出并生成 `system_audit` 事件）；
+   - 非阻断 `warn_char_budget` 体积告警与 `pending_loops` 到期 `check_after` 复核提醒（不设僵化条数硬拒收）；
    - 捕获 `CLOSE_THREAD(distill_worth=True)` 投递至 `distill-queue.json`；
    - 原子推进 `last_log_cursor`；
-3. 实现 `memory/projector.py`，暴露 CLI 命令：
-   - `praxis project`（消费自 `last_log_cursor` 起的增量微批，更新 `active-state.yaml`）；
-   - `praxis rebuild-l1 --days 14`（慢轨全量重放最近 14 天原始 `Log`，打印与当前 `L1` 的 Diff 供校准）；
-   - `praxis status`（用 `rich` 表格清爽展示当前 `L1` 四槽位态势）。
+3. 实现 `memory/context_packer.py` 主干（前移拼装主 Epoch 稳定前缀 + `L1` 超预算热度折叠视图 + 尾随未投影 Log 合并）；
+4. 实现原生异步 `memory/projector.py` 与交互主循环 `chat.py`，暴露命令：
+   - `praxis`（无子命令）：进入永久主交互连续流（挂 `read_wiki` 与 `search_log` 只读工具，支持 `/status` `/flush` `/exit`，退出或切帧自动存 transcript、写 `epoch_digest` 并更新 `L1`）；
+   - `praxis project` / `praxis rebuild-l1 --days 14` / `praxis status`。
 
 **验收标准（DoD）**：
-- 构建首批 ≥ 8 条 Tier 1 确定性 `pytest` 回归用例（重点测：更新线程 A 时线程 B 零丢失、伪造 `source_log_id` 被 Reducer 硬拒绝、过期约束自动驱逐、重复执行 `praxis project` 严格幂等）。
+- 通过 [M1-M2-spec.md](specs/M1-M2-spec.md) 全部 20 项离线自动化测试，敲 `praxis` 可直接与只读版幕僚长连续对话并完成自动结算闭环。
 
 ---
 
-### Milestone 3：主进程确定性审批门 + 上下文装配 + `L2 → L3` 离线蒸馏
+### Milestone 3：主进程确定性审批门 + `L2 → L3` 离线蒸馏（安全写入闭环）
 
-**目标**：打通从日常 `PersonalLog` 到 `PersonalWiki` 的安全受控闭环，并能一键为外部工具装配最小上下文包。
+**目标**：为已可用的只读版 `praxis` 补齐受控写入能力，打通从日常 `PersonalLog` 到 `PersonalWiki` 的安全闭环。
 
 **施工清单**：
 1. 实现 `gatekeeper/policy.py` 与 `gatekeeper/approvals.py`：
    - 策略引擎实现 `(action_type, target_resource, tainted)` 三态判定；
    - 票据持久化至 `approvals.json`，强制计算并落盘 `payload_hash`（SHA-256）、`expires_at` 与 `tainted` 标记；
-   - 实现 CLI：`praxis approvals list`、`praxis approve <id>`（复核未过期 + 哈希一致后由确定性代码执行 + 记 `system_audit`）、`praxis reject <id> --reason "..."`（记入 `PersonalLog` 作负样本）；
+   - 实现 CLI 与主交互流内批复：`praxis approvals list`、`praxis approve <id>`（复核未过期 + 哈希一致后由确定性代码执行 + 记 `system_audit`）、`praxis reject <id> --reason "..."`（记入 `PersonalLog` 作负样本）；
 2. 实现 `gatekeeper/wiki_patcher.py`：封装 `PersonalWiki` 唯一受控写入通道（只接受通过审批门的 unified diff，打补丁后自动执行 `git commit`）；
-3. 实现 `memory/context_packer.py` 与 `praxis pack --role <name> --topics <t1,t2> --project <dir>`：按最小暴露原则输出干净上下文包（`Role + 纯 00-Me + L1 + 指定 Topic _index/笔记 + 项目 AGENTS.md`）；
-4. 实现 `memory/distiller.py` 与 `praxis distill --days 7`：
+3. 扩展 `memory/context_packer.py` 支持蒸馏与 Worker 场景的最小上下文装配；
+4. 实现原生异步 `memory/distiller.py` 与 `praxis distill --days 7`：
    - 优先沿 `distill-queue.json` 回溯原始 `Log` 证据链；
    - 结合 `PersonalWiki` 既有笔记做新知识提炼与信念冲突检测；
    - **绝不直接改文件**，全部打包成 Diff 票据送入 `approvals.json` 等待人工裁决。

@@ -57,14 +57,13 @@ PersonalLog/
 - **严禁进入 `events/`**：底层工具的原始调试 Trace（如几十次 `grep`/编译报错原文、流式 Token）——放进 `transcripts/` 或运维日志按天滚动清理；
 - **唯一主角（语义事实事件）**：用户主动输入原话、Epoch 切帧结算出的高保真摘录（带 `transcript_ref` 指针）、后台 Worker 结构化交付结论、**前台直连交互式 Worker 结束时经 Exit Hook Squash Merge 归流的语义摘录**、以及关键外部状态变动。
 
-### 单条事件最小正交 Schema（6 字段）
+### 单条事件最小正交 Schema（5 字段）
 ```json
 {
   "id": "01JEX9K2M...",
   "ts": "2026-12-07T01:38:26+08:00",
   "kind": "human_note | epoch_digest | worker_outcome | external_event | system_audit",
   "trust": "owner | derived | external_untrusted",
-  "scope": ["praxis", "architecture"],
   "payload": {
     "summary": "...",
     "ref": "transcripts/2026-12-07_01.md"
@@ -72,7 +71,8 @@ PersonalLog/
 }
 ```
 - **ULID (`id`)**：自带毫秒有序时间戳且全局唯一，跨设备离线写入后按行去重排序即可零冲突合并；
-- **信任等级 (`trust`)**：安全生死线——`owner`（最高权威） > `derived`（冲突时无条件让步） > `external_untrusted`（强制隔离，防恶意 Prompt Injection 经由 Log 持久化潜伏并在离线蒸馏时毒化 `PersonalWiki`）。
+- **信任等级 (`trust`)**：安全生死线——`owner`（最高权威） > `derived`（冲突时无条件让步） > `external_untrusted`（强制隔离，防恶意 Prompt Injection 经由 Log 持久化潜伏并在离线蒸馏时毒化 `PersonalWiki`）；
+- **零手工标签负担**：顶层不设易腐烂的人工 `scope` 标签，也不从终端 `cwd` 盲猜项目归属；仅在 100% 明确绑定仓库的 `WorkerOutcomePayload` 内部保留可选 `repo` 字段。
 
 ---
 
@@ -80,20 +80,21 @@ PersonalLog/
 
 严禁让 LLM 每次读流水“全文重写” L1 文档（必然导致静默丢状态、状态膨胀或无根幻觉）。投影算子拆分为四步闭环：
 
-### 4.1 有界状态空间 Schema（硬容量上限 + 强溯源 + TTL）
+### 4.1 正交状态空间 Schema（时间/闭环收敛 + 强溯源 + 视图软预算）
+存储态不设拍脑袋的条数硬拒收（避免拒收新急事或提前踢出导致投影断链）；自然收敛依靠显式闭环与时间衰减（`expires_at` / `stale_days`），超出 `warn_char_budget` 时仅在主上下文加载视图层按热度折叠冷项并告警：
 ```yaml
 updated_at: 2026-12-07T01:45:00+08:00
 last_log_cursor: "01JEX9K2M..."        # 消费位点 Offset，保障严格幂等
 
-active_threads:                        # 硬上限 ≤ 7 条（超限触发聚焦收束提醒）
+active_threads:                        # 球在自己手里的行动主线（超 stale_days 未触达自动退场）
   - id: "thr_xxx"
-    status: active                     # active | blocked | waiting_external
+    status: active                     # active | blocked（与 pending_loops 严格正交）
     state: "..."
     next_action: "..."
     last_touched: 2026-12-07
     source_logs: ["01JEX..."]          # 强制证据锚点，防无根幻觉
 
-pending_loops:                         # 外部/异步挂起闭环，硬上限 ≤ 5 条
+pending_loops:                         # 球在外部的挂起闭环（不受 stale_days 误杀，到期催复核）
   - id: "loop_xxx"
     waiting_for: "..."
     check_after: "2026-12-10"
@@ -104,7 +105,7 @@ transient_constraints:                 # 短期精力/日程约束，必带 TTL
     expires_at: 2026-12-12             # 到期由确定性代码自动驱逐
     source_logs: ["01JEX..."]
 
-open_questions:                        # 近期高热未决问题，硬上限 ≤ 5 条
+open_questions:                        # 纯认知未决问题（超 stale_days 自动退场，解开后可入蒸馏队列）
   - id: "q_xxx"
     question: "..."
     last_touched: 2026-12-07
