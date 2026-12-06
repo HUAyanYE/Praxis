@@ -53,3 +53,4 @@
 | [04-roadmap-and-tradeoffs.md](docs/04-roadmap-and-tradeoffs.md) | 工程落地方针：内核自建 vs 基建借壳、现代 Python 技术栈选型、三阶段演进路线与待解硬骨头清单 |
 | [05-implementation-plan.md](docs/05-implementation-plan.md) | 工程落地施工图：本地三域物理布局、源码模块边界、M1~M5 分阶段里程碑验收标准与 Windows 本地避坑清单 |
 | [M1-M2-spec.md](docs/specs/M1-M2-spec.md) | M1 & M2 详细工程规格书：MiMo 接入、5 字段 LogEvent、FTS5 (`trigram`)、只读 WikiReader、原生异步 Projector/Reducer、`praxis` 交互主入口与 20 项测试矩阵 |
+| [M3-M4-spec.md](docs/specs/M3-M4-spec.md) | M3 & M4 详细工程规格书：确定性审批门与污点追踪、Wiki 乐观锁补丁、两阶段离线蒸馏、双态 Worker、四级物理沙箱、零 PTY 归流与 22 项测试矩阵 |
