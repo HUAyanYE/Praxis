@@ -15,8 +15,9 @@
    - 代理角色与行事风格（Role/Style）归属 Praxis 自身配置层（1 对 N），不得反向污染 `PersonalWiki/00-Me/`；
    - 工程绑定型项目经验留在各自项目目录，不混入跨领域长期知识库。
 3. **无会话流式原则**：
-   - 用户交互层为单条无界连续流；物理上下文帧（Epoch）通过静默裂口与 Token 水位线在后台无感轮换；
-   - 活跃 Epoch 内严禁回改前缀破坏 KV-Cache，异步外部状态变更以 `[State Delta]` 尾追加。
+   - 用户交互层为单条无界连续流，主交互流任意时刻**有且仅允许 1 个活跃物理 Epoch**（串行轮换，绝不并行分叉），主控基座人格永久不变；
+   - 活跃 Epoch 内严禁回改前缀破坏 KV-Cache，异步外部状态变更以 `[State Delta]` 尾追加，日常轻量流程通过按需调用 `Skill` 处理；
+   - 全部 1 对 N 专家角色与强探索/隔离任务均走 `Ephemeral Worker`（支持 `detached` / `interactive_attached`），结束时经 Exit Hook 强制归流进 `PersonalLog`。
 4. **外紧内松安全原则**：
    - 不可逆副作用与权限隔离必须在确定性基础设施层硬锁死，绝不依赖 Prompt 软祈祷；
    - 所有外部事件与下层 Worker 返回均标记为不可信数据（`external_untrusted`），严防二次注入（Confused Deputy）。
