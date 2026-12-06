@@ -1,0 +1,24 @@
+# 运行时缓存与派生索引
+.cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# 本地环境与密钥
+.env
+.env.local
+secrets/
+
+# 操作系统与编辑器噪音
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Python / Node 常见产物（预留）
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+dist/
