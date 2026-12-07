@@ -13,7 +13,7 @@ import pytest
 from pydantic import BaseModel
 from rich.console import Console
 
-from praxis.chat import ChatEngine, handle_chat_approval_command
+from praxis.chat import ChatEngine, handle_chat_approval_command, print_startup_banner
 from praxis.config import PathsConfig, PraxisConfig
 from praxis.gatekeeper.approvals import ActionExecutor, ApprovalQueue
 from praxis.gatekeeper.wiki_patcher import apply_patch_payload
@@ -352,6 +352,12 @@ async def test_distill_taint_propagation_and_single_repair_and_chat_commands(
     )
     buf_console = Console(record=True)
     tid = res.tickets_created[0].approval_id
+    print_startup_banner(engine, buf_console)
+    banner_out = buf_console.export_text()
+    assert "待审票据: 1 张" in banner_out
+    assert "TAINTED" in banner_out
+    assert tid in banner_out
+
     assert handle_chat_approval_command(engine, buf_console, "/approvals")
     assert tid in buf_console.export_text()
 

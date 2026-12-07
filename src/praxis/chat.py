@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -16,12 +18,13 @@ from rich.status import Status
 from rich.table import Table
 
 from praxis.config import PraxisConfig
-from praxis.errors import PathTraversalError, PraxisError
+from praxis.errors import ApprovalStateError, PathTraversalError, PraxisError
 from praxis.gatekeeper.approvals import ApprovalQueue
+from praxis.gatekeeper.wiki_patcher import resolve_editor_argv
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_main_epoch_prefix
 from praxis.memory.projector import Projector
-from praxis.schemas.approval import ApprovalTicket
+from praxis.schemas.approval import ApprovalTicket, WikiPatchActionPayload
 from praxis.schemas.log import EpochDigestPayload, LogEvent
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
@@ -452,6 +455,113 @@ def print_ticket_detail(console: Console, ticket: ApprovalTicket) -> None:
     console.print(ticket.preview)
 
 
+def edit_ticket_in_editor(
+    queue: ApprovalQueue,
+    approval_id: str,
+    *,
+    wiki_dir: Path,
+    now: datetime,
+    console: Console,
+    configured_editor: str | None = None,
+) -> ApprovalTicket | None:
+    """Open drafted Markdown file(s) of a pending wiki_apply_patch ticket in user's editor."""
+    ticket = queue.get(approval_id)
+    if ticket.status != "pending":
+        raise ApprovalStateError(
+            f"Approval {approval_id!r} cannot be edited from status {ticket.status!r}."
+        )
+    payload = ticket.action_payload
+    if not isinstance(payload, WikiPatchActionPayload):
+        raise ApprovalStateError(
+            f"Only wiki_apply_patch tickets can be edited (got {ticket.action_type!r})."
+        )
+
+    editable = [p for p in payload.patches if p.op in ("create", "modify") and p.new_content]
+    if not editable:
+        console.print("[yellow]该票据仅包含删除操作，无可编辑文稿。[/yellow]")
+        return None
+
+    editor_argv = resolve_editor_argv(configured_editor)
+    edited_contents: dict[str, str] = {}
+
+    with tempfile.TemporaryDirectory(prefix="praxis-edit-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, patch in enumerate(editable, start=1):
+            assert patch.new_content is not None
+            stage_file = tmp_root / patch.rel_path
+            stage_file.parent.mkdir(parents=True, exist_ok=True)
+            stage_file.write_text(patch.new_content, encoding="utf-8", newline="\n")
+
+            if len(editable) > 1:
+                console.print(
+                    f"[cyan][{idx}/{len(editable)}][/cyan] 正在用 "
+                    f"{' '.join(editor_argv)} 打开 {patch.rel_path}（保存并关闭窗口以继续）..."
+                )
+            else:
+                console.print(
+                    f"[dim]正在用 {' '.join(editor_argv)} 打开 {patch.rel_path}"
+                    "（保存并关闭窗口后自动重算 Diff）...[/dim]"
+                )
+            proc = subprocess.run([*editor_argv, str(stage_file)], check=False)
+            if proc.returncode != 0:
+                raise PraxisError(
+                    f"Editor exited with code {proc.returncode} while editing {patch.rel_path}."
+                )
+            updated_text = stage_file.read_text(encoding="utf-8")
+            if updated_text != patch.new_content:
+                edited_contents[patch.rel_path] = updated_text
+
+    if not edited_contents:
+        console.print("[dim]未检测到文稿改动，票据保持不变。[/dim]")
+        return None
+
+    updated_ticket = queue.update_wiki_patch_contents(
+        approval_id,
+        wiki_dir=wiki_dir,
+        edited_contents=edited_contents,
+        now=now,
+    )
+    console.print(f"[green]已更新票据草稿并重锁哈希[/green]: {updated_ticket.approval_id}")
+    print_ticket_detail(console, updated_ticket)
+    return updated_ticket
+
+
+def print_startup_banner(engine: ChatEngine, console: Console) -> None:
+    """Print interactive welcome banner plus any pending approval tickets at startup."""
+    pending: list[ApprovalTicket] = []
+    if engine.approval_queue is not None:
+        pending = engine.approval_queue.list_pending(now=engine.now())
+
+    if pending:
+        has_tainted = any(t.tainted for t in pending)
+        taint_note = " [bold red](含 TAINTED)[/bold red]" if has_tainted else ""
+        pending_line = (
+            f"\n[bold yellow]待审票据: {len(pending)} 张[/bold yellow]{taint_note}"
+            "（输入 [bold]/approvals <id>[/bold] 看 Diff，"
+            "[bold]/edit <id>[/bold] 修改草稿，"
+            "[bold]/approve <id>[/bold] 放行）"
+        )
+    else:
+        pending_line = "\n[dim]待审票据: 0[/dim]"
+
+    console.print(
+        Panel.fit(
+            "Praxis 主交互流（只读 + 审批门）已就绪\n"
+            "指令: [bold]/status[/bold] L1  |  "
+            "[bold]/approvals[/bold] 队列  |  "
+            "[bold]/edit <id>[/bold] 改稿  |  "
+            "[bold]/approve <id>[/bold]  |  "
+            "[bold]/reject <id> <理由>[/bold]  |  "
+            "[bold]/flush[/bold] 切帧  |  "
+            "[bold]/exit[/bold] 退出"
+            f"{pending_line}",
+            title="Praxis",
+        )
+    )
+    if pending:
+        print_approvals_table(console, pending, now=engine.now(), title="Pending Approvals")
+
+
 def handle_chat_approval_command(
     engine: ChatEngine,
     console: Console,
@@ -460,6 +570,7 @@ def handle_chat_approval_command(
     if not (
         user_input == "/approvals"
         or user_input.startswith("/approvals ")
+        or user_input.startswith("/edit ")
         or user_input.startswith("/approve ")
         or user_input.startswith("/reject ")
     ):
@@ -481,6 +592,21 @@ def handle_chat_approval_command(
             target_id = user_input[len("/approvals ") :].strip()
             ticket = queue.get(target_id)
             print_ticket_detail(console, ticket)
+            return True
+
+        if user_input.startswith("/edit "):
+            target_id = user_input[len("/edit ") :].strip()
+            if not target_id:
+                console.print("[yellow]用法: /edit <approval_id>[/yellow]")
+                return True
+            edit_ticket_in_editor(
+                queue,
+                target_id,
+                wiki_dir=engine.config.paths.wiki_dir,
+                now=now,
+                console=console,
+                configured_editor=engine.config.gatekeeper.editor,
+            )
             return True
 
         if user_input.startswith("/approve "):
@@ -517,18 +643,7 @@ def handle_chat_approval_command(
 
 async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
     """Terminal REPL driver for `praxis` (no subcommand)."""
-    console.print(
-        Panel.fit(
-            "Praxis 主交互流（只读 + 审批门）已就绪\n"
-            "指令: [bold]/status[/bold] L1  |  "
-            "[bold]/approvals[/bold] 审批队列  |  "
-            "[bold]/approve <id>[/bold]  |  "
-            "[bold]/reject <id> <理由>[/bold]  |  "
-            "[bold]/flush[/bold] 切帧  |  "
-            "[bold]/exit[/bold] 退出",
-            title="Praxis",
-        )
-    )
+    print_startup_banner(engine, console)
 
     while True:
         try:

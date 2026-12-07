@@ -15,6 +15,7 @@ from praxis.errors import (
     ApprovalTamperedError,
     UnsupportedApprovalActionError,
 )
+from praxis.gatekeeper.wiki_patcher import recompile_edited_patches
 from praxis.schemas.approval import (
     ActionType,
     ApprovalPayload,
@@ -285,3 +286,81 @@ class ApprovalQueue:
         self.log_store.append(note_event, force=False)
         self.index_db.upsert(note_event)
         return rejected
+
+    def update_wiki_patch_contents(
+        self,
+        approval_id: str,
+        *,
+        wiki_dir: Path,
+        edited_contents: Mapping[str, str],
+        now: datetime,
+    ) -> ApprovalTicket:
+        """Apply owner manual edits to a pending wiki_apply_patch ticket and re-lock hash."""
+        tickets = self.load_all()
+        match_idx: int | None = None
+        for idx, t in enumerate(tickets):
+            if t.approval_id == approval_id:
+                match_idx = idx
+                break
+        if match_idx is None:
+            raise ApprovalNotFoundError(f"Approval ticket not found: {approval_id!r}")
+
+        ticket = tickets[match_idx]
+        if ticket.status != "pending":
+            raise ApprovalStateError(
+                f"Approval {approval_id!r} cannot be edited from status {ticket.status!r}."
+            )
+        if now > ticket.expires_at:
+            expired = ticket.model_copy(
+                update={
+                    "status": "expired",
+                    "decided_at": now,
+                    "decision_note": "expired before edit",
+                }
+            )
+            self._replace_ticket(tickets, match_idx, expired)
+            raise ApprovalExpiredError(
+                f"Approval {approval_id!r} expired at {ticket.expires_at.isoformat()}."
+            )
+
+        recomputed_hash = compute_payload_hash(ticket.action_payload)
+        if not hmac.compare_digest(recomputed_hash, ticket.payload_hash):
+            raise ApprovalTamperedError(
+                f"Payload hash mismatch for {approval_id!r}: refusing to edit tampered ticket."
+            )
+
+        payload = ticket.action_payload
+        if not isinstance(payload, WikiPatchActionPayload):
+            raise ApprovalStateError(
+                "Only wiki_apply_patch tickets support content editing "
+                f"(got {ticket.action_type!r})."
+            )
+
+        new_patches = recompile_edited_patches(wiki_dir, payload.patches, edited_contents)
+        new_payload = payload.model_copy(update={"patches": new_patches})
+        new_hash = compute_payload_hash(new_payload)
+
+        preview_parts: list[str] = []
+        if ticket.tainted:
+            preview_parts.append(
+                "[TAINTED INPUT: Contains external_untrusted evidence — verify carefully]"
+            )
+        preview_parts.append(f"Edited by owner at {now.isoformat(timespec='seconds')}")
+        preview_parts.append("\nUnified Diff:")
+        preview_parts.extend(p.unified_diff.rstrip() for p in new_patches if p.unified_diff.strip())
+
+        updated = ticket.model_copy(
+            update={
+                "action_payload": new_payload,
+                "payload_hash": new_hash,
+                "preview": "\n".join(preview_parts),
+            }
+        )
+        self._replace_ticket(tickets, match_idx, updated)
+        self._audit(
+            now=now,
+            action="approval_edited",
+            detail=f"Owner edited {len(edited_contents)} file(s) in {approval_id}",
+            related_ids=[approval_id],
+        )
+        return updated

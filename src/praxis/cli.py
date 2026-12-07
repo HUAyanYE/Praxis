@@ -15,6 +15,7 @@ from rich.table import Table
 
 from praxis.chat import (
     ChatEngine,
+    edit_ticket_in_editor,
     print_approvals_table,
     print_ticket_detail,
     run_interactive_chat,
@@ -430,6 +431,7 @@ def distill(
             )
             console.print(
                 "[dim]使用 `praxis approvals <id>` 查看完整 Diff，"
+                "使用 `praxis edit <id>` 在编辑器中修改草稿，"
                 "使用 `praxis approve <id>` 放行落盘。[/dim]"
             )
         for warn in res.warnings:
@@ -461,6 +463,31 @@ def approvals(
             return
         ticket = queue.get(target)
         print_ticket_detail(console, ticket)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def edit(
+    approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending wiki patch ticket")],
+    editor: Annotated[
+        str | None,
+        typer.Option("--editor", help="Override editor command (e.g. 'code --wait' or 'notepad')"),
+    ] = None,
+) -> None:
+    """Open a pending distill draft in your text editor, then recompute diff and payload hash."""
+    try:
+        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        edit_ticket_in_editor(
+            queue,
+            approval_id,
+            wiki_dir=cfg.paths.wiki_dir,
+            now=now,
+            console=console,
+            configured_editor=editor or cfg.gatekeeper.editor,
+        )
     except Exception as exc:
         _handle_error(exc)
 

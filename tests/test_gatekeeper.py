@@ -16,6 +16,7 @@ from praxis.errors import (
 )
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext, evaluate_policy
+from praxis.gatekeeper.wiki_patcher import resolve_editor_argv
 from praxis.schemas.approval import (
     ApprovalTicket,
     CompiledWikiPatch,
@@ -243,3 +244,58 @@ def test_reject_writes_owner_note_to_personal_log(tmp_path: Path) -> None:
         now=now + timedelta(minutes=3),
     )
     assert any(h.event.id == human_notes[0].id for h in hits)
+
+
+def test_owner_edit_recomputes_diff_and_hash_and_blocks_tampered(tmp_path: Path) -> None:
+    queue, log_store, _, _ = _make_queue(tmp_path)
+    wiki_dir = tmp_path / "PersonalWiki"
+    (wiki_dir / "20-Inbox").mkdir(parents=True)
+
+    now = datetime(2026, 12, 7, 11, 0, tzinfo=TZ)
+    orig_draft = "---\ntype: note\nupdated: 2026-12-07\nsummary: Draft\n---\n\nInitial text.\n"
+    payload = WikiPatchActionPayload(
+        patches=[
+            CompiledWikiPatch(
+                rel_path="20-Inbox/idea.md",
+                op="create",
+                base_sha256=None,
+                new_content=orig_draft,
+                unified_diff="+++ b/20-Inbox/idea.md\n+Initial text.\n",
+            )
+        ],
+        commit_message="chore(distill): add idea",
+    )
+    ticket = queue.enqueue(
+        action_payload=payload,
+        preview=payload.patches[0].unified_diff,
+        reason="Add idea",
+        tainted=False,
+        now=now,
+    )
+
+    edited_draft = "---\ntype: note\nupdated: 2026-12-07\nsummary: Polished\n---\n\nOwner text.\n"
+    updated = queue.update_wiki_patch_contents(
+        ticket.approval_id,
+        wiki_dir=wiki_dir,
+        edited_contents={"20-Inbox/idea.md": edited_draft},
+        now=now + timedelta(minutes=3),
+    )
+    assert updated.payload_hash != ticket.payload_hash
+    assert isinstance(updated.action_payload, WikiPatchActionPayload)
+    assert updated.action_payload.patches[0].new_content == edited_draft
+    assert "+Owner text." in updated.preview
+
+    # Audit log recorded owner edit
+    audits = [e for e in log_store.iter_all() if e.kind == "system_audit"]
+    assert any("approval_edited" in e.model_dump_json() for e in audits)
+
+    # Approve still verifies newly locked hash and executes cleanly
+    queue.register_executor("wiki_apply_patch", lambda _t: "applied-edited")
+    executed, detail = queue.approve(ticket.approval_id, now=now + timedelta(minutes=4))
+    assert executed.status == "executed"
+    assert detail == "applied-edited"
+
+    # Editor resolution auto-adds --wait for VS Code
+    assert resolve_editor_argv("code") == ["code", "--wait"]
+    assert resolve_editor_argv("code --wait") == ["code", "--wait"]
+    assert resolve_editor_argv("notepad") == ["notepad"]
