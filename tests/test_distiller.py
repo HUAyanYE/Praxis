@@ -13,7 +13,13 @@ import pytest
 from pydantic import BaseModel
 from rich.console import Console
 
-from praxis.chat import ChatEngine, handle_chat_approval_command, print_startup_banner
+from praxis.chat import (
+    ChatEngine,
+    handle_chat_approval_command,
+    handle_chat_distill_command,
+    handle_unknown_slash_command,
+    print_startup_banner,
+)
 from praxis.config import PathsConfig, PraxisConfig
 from praxis.gatekeeper.approvals import ActionExecutor, ApprovalQueue
 from praxis.gatekeeper.wiki_patcher import apply_patch_payload
@@ -363,3 +369,61 @@ async def test_distill_taint_propagation_and_single_repair_and_chat_commands(
 
     assert handle_chat_approval_command(engine, buf_console, f"/approve {tid}")
     assert queue.get(tid).status == "executed"
+
+    # Unknown slash commands are intercepted locally and never forwarded to LLM
+    assert handle_unknown_slash_command(buf_console, "/nonexistent_cmd") is True
+    assert "未发送给 LLM" in buf_console.export_text()
+    assert handle_unknown_slash_command(buf_console, "normal text") is False
+
+
+@pytest.mark.asyncio
+async def test_in_chat_distill_slash_command_enqueues_real_ticket(tmp_path: Path) -> None:
+    cfg, log_store, index_db, wiki_reader, state_store, queue = _setup_env(tmp_path)
+    now = datetime(2026, 12, 7, 16, 0, tzinfo=TZ)
+
+    ev = LogEvent(
+        id=new_ulid(now - timedelta(minutes=10)),
+        ts=now - timedelta(minutes=10),
+        kind="human_note",
+        trust="owner",
+        payload=HumanNotePayload(text="Unverified single-shot method should incubate in 20-Inbox."),
+    )
+    log_store.append(ev)
+    index_db.upsert(ev)
+
+    stage_a = DistillStageAOutput(wiki_paths_to_read=[], focus_summary="Incubate in inbox")
+    stage_b = DistillStageBOutput(
+        wiki_edits=[
+            WikiAppendSectionOp(
+                rel_path="10-Topics/agent/_index.md",
+                content="## Incubate Rule\nUnverified methods start in 20-Inbox/.",
+            )
+        ]
+    )
+    llm = SequenceFakeLLM([stage_a, stage_b])
+    distiller = Distiller(
+        config=cfg,
+        log_store=log_store,
+        state_store=state_store,
+        wiki_reader=wiki_reader,
+        approval_queue=queue,
+        llm_client=llm,
+    )
+    projector = Projector(cfg, log_store, state_store, llm)
+    engine = ChatEngine(
+        config=cfg,
+        log_store=log_store,
+        index_db=index_db,
+        wiki_reader=wiki_reader,
+        state_store=state_store,
+        llm_client=llm,
+        projector=projector,
+        approval_queue=queue,
+        distiller=distiller,
+        now_fn=lambda: now,
+    )
+    buf_console = Console(record=True)
+    handled = await handle_chat_distill_command(engine, buf_console, "/distill 7")
+    assert handled is True
+    assert len(queue.list_pending(now=now)) == 1
+    assert "tickets=1" in buf_console.export_text()

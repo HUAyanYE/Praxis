@@ -23,6 +23,7 @@ from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.wiki_patcher import resolve_editor_argv
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_main_epoch_prefix
+from praxis.memory.distiller import Distiller, DistillResult
 from praxis.memory.projector import Projector
 from praxis.schemas.approval import ApprovalTicket, WikiPatchActionPayload
 from praxis.schemas.log import EpochDigestPayload, LogEvent
@@ -119,6 +120,7 @@ class ChatEngine:
         llm_client: LLMClientProtocol,
         projector: Projector,
         approval_queue: ApprovalQueue | None = None,
+        distiller: Distiller | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
@@ -129,6 +131,7 @@ class ChatEngine:
         self.llm_client = llm_client
         self.projector = projector
         self.approval_queue = approval_queue
+        self.distiller = distiller
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
         self.messages: list[dict[str, Any]] = []
         self.user_turns_in_epoch: int = 0
@@ -526,6 +529,37 @@ def edit_ticket_in_editor(
     return updated_ticket
 
 
+def print_distill_result(console: Console, res: DistillResult, *, now: datetime) -> None:
+    taint_str = "[bold red]TAINTED[/bold red]" if res.tainted else "[green]clean[/green]"
+    console.print(
+        f"events={res.events_scanned} candidates={res.candidates_scanned} "
+        f"wiki_read={len(res.wiki_files_read)} tickets={len(res.tickets_created)} "
+        f"conflicts={len(res.belief_conflicts)} taint={taint_str}"
+    )
+    if res.nothing_to_distill_reason:
+        console.print(f"[dim]{res.nothing_to_distill_reason}[/dim]")
+    if res.belief_conflicts:
+        console.print("\n[bold yellow]Belief Conflicts Detected:[/bold yellow]")
+        for c in res.belief_conflicts:
+            console.print(
+                f"  - [cyan]{c.wiki_rel_path}[/cyan] (log={c.new_evidence_log_id}): "
+                f"{c.conflict_explanation} -> {c.suggested_direction}"
+            )
+    if res.tickets_created:
+        print_approvals_table(
+            console,
+            res.tickets_created,
+            now=now,
+            title="Enqueued Distill Approvals",
+        )
+        console.print(
+            "[dim]使用 `/approvals <id>` 或 `praxis approvals <id>` 查看 Diff，"
+            "`/edit <id>` 改稿，`/approve <id>` 放行落盘。[/dim]"
+        )
+    for warn in res.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {warn}")
+
+
 def print_startup_banner(engine: ChatEngine, console: Console) -> None:
     """Print interactive welcome banner plus any pending approval tickets at startup."""
     pending: list[ApprovalTicket] = []
@@ -548,6 +582,7 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
         Panel.fit(
             "Praxis 主交互流（只读 + 审批门）已就绪\n"
             "指令: [bold]/status[/bold] L1  |  "
+            "[bold]/distill [days][/bold] 蒸馏  |  "
             "[bold]/approvals[/bold] 队列  |  "
             "[bold]/edit <id>[/bold] 改稿  |  "
             "[bold]/approve <id>[/bold]  |  "
@@ -560,6 +595,70 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
     )
     if pending:
         print_approvals_table(console, pending, now=engine.now(), title="Pending Approvals")
+
+
+KNOWN_SLASH_COMMANDS_HINT = (
+    "/status, /distill [days], /approvals [id], /edit <id>, "
+    "/approve <id>, /reject <id> <reason>, /flush, /help, /exit"
+)
+
+
+async def handle_chat_distill_command(
+    engine: ChatEngine,
+    console: Console,
+    user_input: str,
+) -> bool:
+    if not (user_input == "/distill" or user_input.startswith("/distill ")):
+        return False
+
+    if engine.distiller is None:
+        console.print("[yellow]当前会话未挂载蒸馏引擎。[/yellow]")
+        return True
+
+    arg = user_input[len("/distill") :].strip()
+    days: int | None = None
+    if arg:
+        try:
+            days = int(arg)
+            if days < 1:
+                raise ValueError("days must be >= 1")
+        except ValueError:
+            console.print("[yellow]用法: /distill [days]（例如 /distill 或 /distill 14）[/yellow]")
+            return True
+
+    if engine.user_turns_in_epoch > 0:
+        console.print(
+            "[dim]提示：当前对话帧尚未 /flush，本次蒸馏仅扫描已落盘的 PersonalLog"
+            "（如需纳入当前对话请先执行 /flush）。[/dim]"
+        )
+
+    now = engine.now()
+    status = Status("[dim]正在执行两阶段 L2 → L3 蒸馏...[/dim]", console=console)
+    status.start()
+    try:
+        res = await engine.distiller.run_distill(now=now, days=days)
+    except Exception as exc:
+        status.stop()
+        console.print(f"[red]蒸馏失败 ({type(exc).__name__}): {exc}[/red]")
+        return True
+    status.stop()
+    print_distill_result(console, res, now=now)
+    return True
+
+
+def handle_unknown_slash_command(console: Console, user_input: str) -> bool:
+    """Intercept unknown `/...` commands locally so LLM never roleplays system commands."""
+    if not user_input.startswith("/"):
+        return False
+    if user_input == "/help":
+        console.print(f"[cyan]可用内置命令:[/cyan] {KNOWN_SLASH_COMMANDS_HINT}")
+        return True
+    cmd = user_input.split(maxsplit=1)[0]
+    console.print(
+        f"[yellow]未知内置命令 {cmd!r}（已本地拦截，未发送给 LLM）。[/yellow]\n"
+        f"[dim]可用命令: {KNOWN_SLASH_COMMANDS_HINT}[/dim]"
+    )
+    return True
 
 
 def handle_chat_approval_command(
@@ -654,6 +753,9 @@ async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
         if not user_input:
             continue
 
+        if await handle_chat_distill_command(engine, console, user_input):
+            continue
+
         if handle_chat_approval_command(engine, console, user_input):
             continue
 
@@ -697,5 +799,8 @@ async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
                 except PraxisError as exc:
                     console.print(f"[red]退出结算失败（原始对话未覆盖旧 L1）: {exc}[/red]")
             break
+
+        if handle_unknown_slash_command(console, user_input):
+            continue
 
         await _run_streaming_turn(engine, console, user_input)

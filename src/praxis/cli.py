@@ -17,6 +17,7 @@ from praxis.chat import (
     ChatEngine,
     edit_ticket_in_editor,
     print_approvals_table,
+    print_distill_result,
     print_ticket_detail,
     run_interactive_chat,
 )
@@ -122,6 +123,14 @@ def main(ctx: typer.Context) -> None:
         llm = LLMClient(cfg.llm.default)
         projector = Projector(cfg, log_store, state_store, llm)
         approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        distiller = Distiller(
+            config=cfg,
+            log_store=log_store,
+            state_store=state_store,
+            wiki_reader=wiki_reader,
+            approval_queue=approval_queue,
+            llm_client=llm,
+        )
         engine = ChatEngine(
             config=cfg,
             log_store=log_store,
@@ -131,6 +140,7 @@ def main(ctx: typer.Context) -> None:
             llm_client=llm,
             projector=projector,
             approval_queue=approval_queue,
+            distiller=distiller,
         )
         asyncio.run(run_interactive_chat(engine, console))
     except Exception as exc:
@@ -407,35 +417,7 @@ def distill(
             llm_client=llm,
         )
         res = asyncio.run(distiller.run_distill(now=now, days=days))
-        taint_str = "[bold red]TAINTED[/bold red]" if res.tainted else "[green]clean[/green]"
-        console.print(
-            f"events={res.events_scanned} candidates={res.candidates_scanned} "
-            f"wiki_read={len(res.wiki_files_read)} tickets={len(res.tickets_created)} "
-            f"conflicts={len(res.belief_conflicts)} taint={taint_str}"
-        )
-        if res.nothing_to_distill_reason:
-            console.print(f"[dim]{res.nothing_to_distill_reason}[/dim]")
-        if res.belief_conflicts:
-            console.print("\n[bold yellow]Belief Conflicts Detected:[/bold yellow]")
-            for c in res.belief_conflicts:
-                console.print(
-                    f"  - [cyan]{c.wiki_rel_path}[/cyan] (log={c.new_evidence_log_id}): "
-                    f"{c.conflict_explanation} -> {c.suggested_direction}"
-                )
-        if res.tickets_created:
-            print_approvals_table(
-                console,
-                res.tickets_created,
-                now=now,
-                title="Enqueued Distill Approvals",
-            )
-            console.print(
-                "[dim]使用 `praxis approvals <id>` 查看完整 Diff，"
-                "使用 `praxis edit <id>` 在编辑器中修改草稿，"
-                "使用 `praxis approve <id>` 放行落盘。[/dim]"
-            )
-        for warn in res.warnings:
-            console.print(f"[yellow]Warning:[/yellow] {warn}")
+        print_distill_result(console, res, now=now)
     except Exception as exc:
         _handle_error(exc)
 
