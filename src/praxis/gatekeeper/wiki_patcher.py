@@ -199,7 +199,19 @@ def compile_ops(wiki_dir: Path, ops: Sequence[WikiEditOp]) -> list[CompiledWikiP
             assert st.current_text is not None
             base = st.current_text.rstrip("\n")
             addition = op.content.lstrip("\n")
-            merged = f"{base}\n\n{addition}" if base else addition
+            if not base:
+                merged = addition
+            else:
+                base_lines = base.splitlines()
+                add_lines = addition.splitlines()
+                is_table_row = (
+                    bool(base_lines)
+                    and bool(add_lines)
+                    and base_lines[-1].lstrip().startswith("|")
+                    and add_lines[0].lstrip().startswith("|")
+                )
+                sep = "\n" if is_table_row else "\n\n"
+                merged = f"{base}{sep}{addition}"
             st.current_text = merged if merged.endswith("\n") else merged + "\n"
 
         else:

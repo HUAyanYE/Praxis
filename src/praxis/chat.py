@@ -37,7 +37,11 @@ OVERLAP_TAIL_TURNS = 3
 
 EPOCH_DIGEST_SYSTEM_PROMPT = """你是 Praxis 的物理上下文帧（Epoch）结算器。
 请将以下一段对话浓缩为高保真、去废话的语义事实摘录（summary）和明确达成的关键决定列表（decisions）。
-严禁编造对话中未出现的信息。"""
+铁律：
+1. 严禁编造对话中未出现的信息。
+2. `decisions` 仅记录**用户明确拍板或已确认的事实/决定**；
+   AI 单方面提出但用户尚未确认或批复的建议、草案、待定方案严禁写入 `decisions`
+   （可在 `summary` 中标明「AI 提议但待用户确认」，防止后续蒸馏产生自激回声室）。"""
 
 
 class _EpochDigestDraft(BaseModel):

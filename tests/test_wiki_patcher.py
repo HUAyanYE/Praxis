@@ -255,3 +255,28 @@ def test_apply_patch_creates_targeted_git_commit_leaving_untracked_drafts(tmp_pa
         text=True,
     )
     assert "?? 20-Inbox/my-uncommitted-draft.md" in status_res.stdout
+
+
+def test_append_section_preserves_markdown_table_continuity(tmp_path: Path) -> None:
+    wiki = _init_wiki_repo(tmp_path)
+    (wiki / "AGENTS.md").write_text(
+        "# Map\n\n| Dir | Desc |\n| :--- | :--- |\n| `10-Topics/agent/` | Agent |\n",
+        encoding="utf-8",
+    )
+
+    patches = compile_ops(
+        wiki,
+        [
+            WikiAppendSectionOp(
+                rel_path="AGENTS.md",
+                content="| `10-Topics/control/` | Control |",
+            )
+        ],
+    )
+    assert len(patches) == 1
+    assert patches[0].new_content is not None
+    assert (
+        "| `10-Topics/agent/` | Agent |\n| `10-Topics/control/` | Control |\n"
+        in patches[0].new_content
+    )
+    assert "\n\n| `10-Topics/control/`" not in patches[0].new_content
