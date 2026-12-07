@@ -13,9 +13,15 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from praxis.chat import ChatEngine, run_interactive_chat
+from praxis.chat import (
+    ChatEngine,
+    print_approvals_table,
+    print_ticket_detail,
+    run_interactive_chat,
+)
 from praxis.config import (
     PraxisConfig,
+    approvals_path_for,
     config_path_for,
     distill_queue_path_for,
     load_config,
@@ -29,8 +35,12 @@ from praxis.errors import (
     PraxisError,
     SensitiveDataBlockedError,
 )
+from praxis.gatekeeper.approvals import ActionExecutor, ApprovalQueue
+from praxis.gatekeeper.wiki_patcher import apply_patch_payload
 from praxis.llm.client import LLMClient
+from praxis.memory.distiller import Distiller
 from praxis.memory.projector import Projector
+from praxis.schemas.approval import ActionType, ApprovalTicket, WikiPatchActionPayload
 from praxis.schemas.log import HumanNotePayload, LogEvent, TrustLevel, extract_searchable_text
 from praxis.storage.atomic import atomic_write_text
 from praxis.storage.index_db import IndexDB
@@ -75,15 +85,42 @@ def _handle_error(exc: Exception) -> None:
     raise exc
 
 
+def _build_approval_queue(
+    home: Path,
+    cfg: PraxisConfig,
+    log_store: LogStore,
+    index_db: IndexDB,
+    state_store: StateStore,
+) -> ApprovalQueue:
+    def _exec_wiki_patch(ticket: ApprovalTicket) -> str:
+        payload = ticket.action_payload
+        if not isinstance(payload, WikiPatchActionPayload):
+            raise TypeError(f"Expected WikiPatchActionPayload, got {type(payload).__name__}")
+        return apply_patch_payload(cfg.paths.wiki_dir, payload)
+
+    executors: dict[ActionType, ActionExecutor] = {
+        "wiki_apply_patch": _exec_wiki_patch,
+    }
+    return ApprovalQueue(
+        approvals_path=approvals_path_for(home),
+        log_store=log_store,
+        index_db=index_db,
+        state_store=state_store,
+        default_ttl_hours=cfg.gatekeeper.default_approval_ttl_hours,
+        executors=executors,
+    )
+
+
 @app.callback(invoke_without_command=True)
 def main(ctx: typer.Context) -> None:
     """Run permanent interactive continuous-stream console when invoked with no subcommand."""
     if ctx.invoked_subcommand is not None:
         return
     try:
-        _, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
         llm = LLMClient(cfg.llm.default)
         projector = Projector(cfg, log_store, state_store, llm)
+        approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         engine = ChatEngine(
             config=cfg,
             log_store=log_store,
@@ -92,6 +129,7 @@ def main(ctx: typer.Context) -> None:
             state_store=state_store,
             llm_client=llm,
             projector=projector,
+            approval_queue=approval_queue,
         )
         asyncio.run(run_interactive_chat(engine, console))
     except Exception as exc:
@@ -345,5 +383,121 @@ def status(
             else:
                 for line in rows:
                     console.print(f"  - {line}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def distill(
+    days: Annotated[int | None, typer.Option("--days")] = None,
+) -> None:
+    """Run two-stage offline L2 -> L3 distillation into ApprovalQueue (never mutates Wiki)."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        llm = LLMClient(cfg.llm.default)
+        approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        distiller = Distiller(
+            config=cfg,
+            log_store=log_store,
+            state_store=state_store,
+            wiki_reader=wiki_reader,
+            approval_queue=approval_queue,
+            llm_client=llm,
+        )
+        res = asyncio.run(distiller.run_distill(now=now, days=days))
+        taint_str = "[bold red]TAINTED[/bold red]" if res.tainted else "[green]clean[/green]"
+        console.print(
+            f"events={res.events_scanned} candidates={res.candidates_scanned} "
+            f"wiki_read={len(res.wiki_files_read)} tickets={len(res.tickets_created)} "
+            f"conflicts={len(res.belief_conflicts)} taint={taint_str}"
+        )
+        if res.nothing_to_distill_reason:
+            console.print(f"[dim]{res.nothing_to_distill_reason}[/dim]")
+        if res.belief_conflicts:
+            console.print("\n[bold yellow]Belief Conflicts Detected:[/bold yellow]")
+            for c in res.belief_conflicts:
+                console.print(
+                    f"  - [cyan]{c.wiki_rel_path}[/cyan] (log={c.new_evidence_log_id}): "
+                    f"{c.conflict_explanation} -> {c.suggested_direction}"
+                )
+        if res.tickets_created:
+            print_approvals_table(
+                console,
+                res.tickets_created,
+                now=now,
+                title="Enqueued Distill Approvals",
+            )
+            console.print(
+                "[dim]使用 `praxis approvals <id>` 查看完整 Diff，"
+                "使用 `praxis approve <id>` 放行落盘。[/dim]"
+            )
+        for warn in res.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {warn}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def approvals(
+    target: Annotated[
+        str | None,
+        typer.Argument(help="Omit or 'list' to show pending; pass an approval_id to inspect diff"),
+    ] = None,
+    show_all: Annotated[
+        bool,
+        typer.Option("--all", help="Include decided/expired tickets"),
+    ] = False,
+) -> None:
+    """List pending approval tickets or inspect a specific ticket's full preview."""
+    try:
+        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        if target is None or target == "list":
+            tickets = queue.load_all() if show_all else queue.list_pending(now=now)
+            title = "All Approval Tickets" if show_all else "Pending Approvals"
+            print_approvals_table(console, tickets, now=now, title=title)
+            return
+        ticket = queue.get(target)
+        print_ticket_detail(console, ticket)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def approve(
+    approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending approval ticket")],
+    note: Annotated[str | None, typer.Option("--note", help="Optional decision note")] = None,
+) -> None:
+    """Verify TTL, SHA-256 payload hash, and optimistic lock, then execute approval ticket."""
+    try:
+        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        ticket, detail = queue.approve(approval_id, now=now, note=note)
+        console.print(
+            f"[green]Approved & Executed:[/green] {ticket.approval_id} "
+            f"({ticket.action_type}) -> {detail}"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def reject(
+    approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending approval ticket")],
+    reason: Annotated[str, typer.Option("--reason", help="Why this proposal is rejected")],
+) -> None:
+    """Reject a pending approval ticket and log owner-trusted feedback to PersonalLog."""
+    try:
+        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        ticket = queue.reject(approval_id, reason=reason, now=now)
+        console.print(
+            f"[yellow]Rejected:[/yellow] {ticket.approval_id} "
+            f"(logged owner feedback into PersonalLog)"
+        )
     except Exception as exc:
         _handle_error(exc)

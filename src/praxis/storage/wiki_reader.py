@@ -49,3 +49,18 @@ class WikiReader:
             except FileNotFoundError:
                 loaded[rel] = ""
         return loaded
+
+    def list_markdown_files(self) -> list[str]:
+        """List all readable .md relative POSIX paths in PersonalWiki (excluding internal dirs)."""
+        if not self.wiki_dir.exists():
+            return []
+        found: list[str] = []
+        for path in self.wiki_dir.rglob("*.md"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(self.wiki_dir)
+            if any(part in BLOCKED_TOP_DIRS for part in rel.parts):
+                continue
+            found.append(rel.as_posix())
+        found.sort()
+        return found

@@ -1,10 +1,10 @@
-"""Permanent interactive continuous-stream main console (M2 read-only edition)."""
+"""Permanent interactive continuous-stream main console (M3 read + gated approval)."""
 
 from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,12 +13,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
 from rich.panel import Panel
 from rich.status import Status
+from rich.table import Table
 
 from praxis.config import PraxisConfig
 from praxis.errors import PathTraversalError, PraxisError
+from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_main_epoch_prefix
 from praxis.memory.projector import Projector
+from praxis.schemas.approval import ApprovalTicket
 from praxis.schemas.log import EpochDigestPayload, LogEvent
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
@@ -112,6 +115,7 @@ class ChatEngine:
         state_store: StateStore,
         llm_client: LLMClientProtocol,
         projector: Projector,
+        approval_queue: ApprovalQueue | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
@@ -121,6 +125,7 @@ class ChatEngine:
         self.state_store = state_store
         self.llm_client = llm_client
         self.projector = projector
+        self.approval_queue = approval_queue
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
         self.messages: list[dict[str, Any]] = []
         self.user_turns_in_epoch: int = 0
@@ -400,14 +405,127 @@ async def _run_streaming_turn(
         console.print(f"[red]请求失败 ({type(exc).__name__}): {exc}[/red]")
 
 
+def print_approvals_table(
+    console: Console,
+    tickets: Sequence[ApprovalTicket],
+    *,
+    now: datetime,
+    title: str = "Pending Approvals",
+) -> None:
+    if not tickets:
+        console.print("[dim]当前没有待审票据。[/dim]")
+        return
+    table = Table(title=title)
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Action", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Taint", no_wrap=True)
+    table.add_column("TTL", justify="right", no_wrap=True)
+    table.add_column("Reason")
+    for t in tickets:
+        taint_badge = "[bold red]TAINTED[/bold red]" if t.tainted else "[green]clean[/green]"
+        rem_sec = int((t.expires_at - now).total_seconds())
+        if t.status != "pending":
+            ttl_str = "-"
+        elif rem_sec <= 0:
+            ttl_str = "[red]expired[/red]"
+        else:
+            hours, rem = divmod(rem_sec, 3600)
+            mins = rem // 60
+            ttl_str = f"{hours}h{mins:02d}m"
+        table.add_row(t.approval_id, t.action_type, t.status, taint_badge, ttl_str, t.reason)
+    console.print(table)
+
+
+def print_ticket_detail(console: Console, ticket: ApprovalTicket) -> None:
+    taint_label = "[bold red]TAINTED[/bold red]" if ticket.tainted else "[green]clean[/green]"
+    header = (
+        f"[bold]ID:[/bold] {ticket.approval_id}  |  "
+        f"[bold]Action:[/bold] {ticket.action_type}  |  "
+        f"[bold]Status:[/bold] {ticket.status}  |  "
+        f"[bold]Taint:[/bold] {taint_label}\n"
+        f"[bold]Expires:[/bold] {ticket.expires_at.isoformat(timespec='seconds')}  |  "
+        f"[bold]Hash:[/bold] {ticket.payload_hash[:23]}...\n"
+        f"[bold]Reason:[/bold] {ticket.reason}"
+    )
+    console.print(Panel(header, title="Approval Ticket"))
+    console.print(ticket.preview)
+
+
+def handle_chat_approval_command(
+    engine: ChatEngine,
+    console: Console,
+    user_input: str,
+) -> bool:
+    if not (
+        user_input == "/approvals"
+        or user_input.startswith("/approvals ")
+        or user_input.startswith("/approve ")
+        or user_input.startswith("/reject ")
+    ):
+        return False
+
+    queue = engine.approval_queue
+    if queue is None:
+        console.print("[yellow]当前会话未挂载审批队列。[/yellow]")
+        return True
+
+    now = engine.now()
+    try:
+        if user_input == "/approvals":
+            pending = queue.list_pending(now=now)
+            print_approvals_table(console, pending, now=now)
+            return True
+
+        if user_input.startswith("/approvals "):
+            target_id = user_input[len("/approvals ") :].strip()
+            ticket = queue.get(target_id)
+            print_ticket_detail(console, ticket)
+            return True
+
+        if user_input.startswith("/approve "):
+            target_id = user_input[len("/approve ") :].strip()
+            if not target_id:
+                console.print("[yellow]用法: /approve <approval_id>[/yellow]")
+                return True
+            ticket, detail = queue.approve(target_id, now=now)
+            console.print(
+                f"[green]已批准并执行[/green] {ticket.approval_id} "
+                f"({ticket.action_type}): {detail}"
+            )
+            return True
+
+        if user_input.startswith("/reject "):
+            rest = user_input[len("/reject ") :].strip()
+            parts = rest.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print("[yellow]用法: /reject <approval_id> <reason>[/yellow]")
+                return True
+            target_id, reason = parts[0], parts[1].strip()
+            ticket = queue.reject(target_id, reason=reason, now=now)
+            console.print(
+                f"[yellow]已驳回[/yellow] {ticket.approval_id}"
+                "（理由已按 owner 权重记入 PersonalLog）"
+            )
+            return True
+    except (PraxisError, ValueError) as exc:
+        console.print(f"[red]审批操作失败: {exc}[/red]")
+        return True
+
+    return False
+
+
 async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
     """Terminal REPL driver for `praxis` (no subcommand)."""
     console.print(
         Panel.fit(
-            "Praxis 主交互流（M2 只读版）已就绪\n"
-            "指令: [bold]/status[/bold] 查看 L1  |  "
-            "[bold]/flush[/bold] 提前切帧结算  |  "
-            "[bold]/exit[/bold] 优雅退出",
+            "Praxis 主交互流（只读 + 审批门）已就绪\n"
+            "指令: [bold]/status[/bold] L1  |  "
+            "[bold]/approvals[/bold] 审批队列  |  "
+            "[bold]/approve <id>[/bold]  |  "
+            "[bold]/reject <id> <理由>[/bold]  |  "
+            "[bold]/flush[/bold] 切帧  |  "
+            "[bold]/exit[/bold] 退出",
             title="Praxis",
         )
     )
@@ -419,6 +537,9 @@ async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
             user_input = "/exit"
 
         if not user_input:
+            continue
+
+        if handle_chat_approval_command(engine, console, user_input):
             continue
 
         if user_input == "/status":

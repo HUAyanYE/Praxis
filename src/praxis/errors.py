@@ -44,3 +44,39 @@ class PathTraversalError(PraxisError):
 
 class LLMProjectionError(PraxisError):
     """Raised when LLM API call or structured JSON validation fails after retries."""
+
+
+class ApprovalError(PraxisError):
+    """Base error for Policy Gatekeeper and Approval Queue operations."""
+
+
+class ApprovalNotFoundError(ApprovalError):
+    """Raised when an approval ticket ID does not exist."""
+
+
+class ApprovalExpiredError(ApprovalError):
+    """Raised when attempting to execute an expired approval ticket."""
+
+
+class ApprovalTamperedError(ApprovalError):
+    """Raised when recomputed payload hash does not match ticket.payload_hash."""
+
+
+class ApprovalStateError(ApprovalError):
+    """Raised when an approval ticket is not in a valid state for the requested transition."""
+
+
+class UnsupportedApprovalActionError(ApprovalError):
+    """Raised when no executor is registered for an approval ticket's action_type."""
+
+
+class WikiPatchError(PraxisError):
+    """Base error for PersonalWiki patch compilation or execution."""
+
+
+class AmbiguousPatchTargetError(WikiPatchError):
+    """Raised when replace_block target_exact does not match uniquely (0 or >=2 hits)."""
+
+
+class WikiConcurrentEditError(WikiPatchError):
+    """Raised when PersonalWiki file changed on disk since patch compilation (base_sha256)."""

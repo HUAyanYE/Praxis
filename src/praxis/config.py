@@ -98,6 +98,20 @@ class GuardConfig(BaseModel):
     deny_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_PATTERNS))
 
 
+class GatekeeperConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    default_approval_ttl_hours: int = Field(default=12, ge=1, le=168)
+    auto_allow_clean_inbox_write: bool = False
+
+
+class DistillerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    lookback_days: int = Field(default=7, ge=1, le=365)
+    max_wiki_files_per_run: int = Field(default=8, ge=1, le=32)
+
+
 class PraxisConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -108,6 +122,8 @@ class PraxisConfig(BaseModel):
     l1: L1Config = Field(default_factory=L1Config)
     search: SearchConfig = Field(default_factory=SearchConfig)
     guard: GuardConfig = Field(default_factory=GuardConfig)
+    gatekeeper: GatekeeperConfig = Field(default_factory=GatekeeperConfig)
+    distiller: DistillerConfig = Field(default_factory=DistillerConfig)
 
     def batch_max_chars(self) -> int:
         return int(
@@ -136,6 +152,10 @@ def state_path_for(home: Path) -> Path:
 
 def distill_queue_path_for(home: Path) -> Path:
     return home / "distill-queue.json"
+
+
+def approvals_path_for(home: Path) -> Path:
+    return home / "approvals.json"
 
 
 def load_config(home: Path | None = None) -> PraxisConfig:
@@ -192,4 +212,12 @@ deny_patterns = [
   '\\b(sk|tp|ttp)-[A-Za-z0-9]{{20,}}\\b',
   '\\b\\d{{17}}[\\dXx]\\b',
 ]
+
+[gatekeeper]
+default_approval_ttl_hours = 12
+auto_allow_clean_inbox_write = false
+
+[distiller]
+lookback_days = 7
+max_wiki_files_per_run = 8
 '''

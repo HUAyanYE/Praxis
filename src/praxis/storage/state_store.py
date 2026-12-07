@@ -56,14 +56,36 @@ class StateStore:
         items = json.loads(raw)
         return [DistillCandidate.model_validate(item) for item in items]
 
-    def append_distill_candidates(self, new_candidates: list[DistillCandidate]) -> None:
-        if not new_candidates:
-            return
-        existing = self.load_distill_queue()
-        combined = [*existing, *new_candidates]
+    def load_unconsumed_distill_candidates(self) -> list[DistillCandidate]:
+        return [c for c in self.load_distill_queue() if not c.consumed]
+
+    def _save_distill_queue(self, items: list[DistillCandidate]) -> None:
         serialized = json.dumps(
-            [c.model_dump(mode="json") for c in combined],
+            [c.model_dump(mode="json") for c in items],
             ensure_ascii=False,
             indent=2,
         )
         atomic_write_text(self.distill_queue_path, serialized + "\n")
+
+    def append_distill_candidates(self, new_candidates: list[DistillCandidate]) -> None:
+        if not new_candidates:
+            return
+        existing = self.load_distill_queue()
+        self._save_distill_queue([*existing, *new_candidates])
+
+    def mark_distill_candidates_consumed(self, candidate_ids: list[str]) -> int:
+        if not candidate_ids:
+            return 0
+        target_ids = set(candidate_ids)
+        existing = self.load_distill_queue()
+        updated: list[DistillCandidate] = []
+        marked = 0
+        for item in existing:
+            if item.candidate_id in target_ids and not item.consumed:
+                updated.append(item.model_copy(update={"consumed": True}))
+                marked += 1
+            else:
+                updated.append(item)
+        if marked > 0:
+            self._save_distill_queue(updated)
+        return marked
