@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-import os
 import re
-import shlex
 import subprocess
-import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -323,81 +320,3 @@ def apply_patch_payload(wiki_dir: Path, payload: WikiPatchActionPayload) -> str:
         return f"git:{sha} ({len(changed_rel_paths)} files)"
 
     return f"applied ({len(changed_rel_paths)} files, no git repo)"
-
-
-def recompile_edited_patches(
-    wiki_dir: Path,
-    patches: Sequence[CompiledWikiPatch],
-    edited_contents: Mapping[str, str],
-) -> list[CompiledWikiPatch]:
-    """Recompute unified diffs after human owner edits drafted Markdown content.
-
-    Verifies existing base_sha256 locks and create_file frontmatter so stale or
-    malformed edits fail immediately before re-hashing the approval ticket.
-    """
-    updated: list[CompiledWikiPatch] = []
-    for patch in patches:
-        if patch.rel_path not in edited_contents or patch.op == "delete":
-            updated.append(patch)
-            continue
-
-        norm_rel, target = _safe_wiki_path(wiki_dir, patch.rel_path)
-        raw_new = edited_contents[patch.rel_path]
-        normalized_new = raw_new if raw_new.endswith("\n") else raw_new + "\n"
-
-        if patch.op == "create":
-            _validate_frontmatter(norm_rel, normalized_new)
-            diff_text = _make_unified_diff(norm_rel, "create", "", normalized_new)
-            updated.append(
-                patch.model_copy(
-                    update={
-                        "new_content": normalized_new,
-                        "unified_diff": diff_text,
-                    }
-                )
-            )
-        else:
-            if not target.is_file():
-                raise WikiConcurrentEditError(
-                    f"Cannot edit stale patch: {norm_rel!r} no longer exists on disk."
-                )
-            current_sha = _sha256_file(target)
-            if current_sha != patch.base_sha256:
-                raise WikiConcurrentEditError(
-                    f"Cannot edit stale patch for {norm_rel!r}: file was modified externally."
-                )
-            orig_text = target.read_text(encoding="utf-8")
-            diff_text = _make_unified_diff(norm_rel, "modify", orig_text, normalized_new)
-            updated.append(
-                patch.model_copy(
-                    update={
-                        "new_content": normalized_new,
-                        "unified_diff": diff_text,
-                    }
-                )
-            )
-    return updated
-
-
-_BLOCKING_FLAG_EDITORS = frozenset({"code", "code.cmd", "code.exe", "cursor", "cursor.cmd"})
-
-
-def resolve_editor_argv(configured_editor: str | None = None) -> list[str]:
-    """Resolve human text editor command argv (auto-adding --wait for VS Code / Cursor)."""
-    raw = (
-        (configured_editor or "").strip()
-        or os.environ.get("PRAXIS_EDITOR", "").strip()
-        or os.environ.get("VISUAL", "").strip()
-        or os.environ.get("EDITOR", "").strip()
-    )
-    if not raw:
-        return ["notepad"] if sys.platform == "win32" else ["vi"]
-
-    argv = shlex.split(raw, posix=(sys.platform != "win32"))
-    if not argv:
-        return ["notepad"] if sys.platform == "win32" else ["vi"]
-
-    exe_name = Path(argv[0]).name.lower()
-    if exe_name in _BLOCKING_FLAG_EDITORS and "--wait" not in argv and "-w" not in argv:
-        argv.append("--wait")
-    return argv

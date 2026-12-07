@@ -103,7 +103,6 @@ class GatekeeperConfig(BaseModel):
 
     default_approval_ttl_hours: int = Field(default=12, ge=1, le=168)
     auto_allow_clean_inbox_write: bool = False
-    editor: str | None = None
 
 
 class DistillerConfig(BaseModel):

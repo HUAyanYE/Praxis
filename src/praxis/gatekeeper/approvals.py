@@ -15,7 +15,6 @@ from praxis.errors import (
     ApprovalTamperedError,
     UnsupportedApprovalActionError,
 )
-from praxis.gatekeeper.wiki_patcher import recompile_edited_patches
 from praxis.schemas.approval import (
     ActionType,
     ApprovalPayload,
@@ -238,17 +237,52 @@ class ApprovalQueue:
         )
         return executed, exec_detail
 
+    def verify_pending_unmodified(self, approval_id: str, *, now: datetime) -> ApprovalTicket:
+        """Verify ticket exists, is pending, unexpired, and passes SHA-256 anti-TOCTOU check."""
+        tickets = self.load_all()
+        match_idx: int | None = None
+        for idx, t in enumerate(tickets):
+            if t.approval_id == approval_id:
+                match_idx = idx
+                break
+        if match_idx is None:
+            raise ApprovalNotFoundError(f"Approval ticket not found: {approval_id!r}")
+
+        ticket = tickets[match_idx]
+        if ticket.status != "pending":
+            raise ApprovalStateError(
+                f"Approval {approval_id!r} is not pending (status={ticket.status!r})."
+            )
+        if now > ticket.expires_at:
+            expired = ticket.model_copy(
+                update={
+                    "status": "expired",
+                    "decided_at": now,
+                    "decision_note": "expired",
+                }
+            )
+            self._replace_ticket(tickets, match_idx, expired)
+            raise ApprovalExpiredError(
+                f"Approval {approval_id!r} expired at {ticket.expires_at.isoformat()}."
+            )
+
+        recomputed_hash = compute_payload_hash(ticket.action_payload)
+        if not hmac.compare_digest(recomputed_hash, ticket.payload_hash):
+            raise ApprovalTamperedError(
+                f"Payload hash mismatch for {approval_id!r}: "
+                f"expected {ticket.payload_hash}, computed {recomputed_hash}."
+            )
+        return ticket
+
     def reject(
         self,
         approval_id: str,
         *,
-        reason: str,
         now: datetime,
+        reason: str | None = None,
     ) -> ApprovalTicket:
-        """Mark ticket rejected and log owner-trusted rejection note into PersonalLog."""
-        clean_reason = reason.strip()
-        if not clean_reason:
-            raise ValueError("Rejection reason must not be empty.")
+        """Mark ticket rejected; log owner-trusted human_note when reason is provided."""
+        clean_reason = (reason or "").strip()
 
         tickets = self.load_all()
         match_idx: int | None = None
@@ -269,98 +303,28 @@ class ApprovalQueue:
             update={
                 "status": "rejected",
                 "decided_at": now,
-                "decision_note": clean_reason[:300],
+                "decision_note": clean_reason[:300] if clean_reason else None,
             }
         )
         self._replace_ticket(tickets, match_idx, rejected)
 
-        note_event = LogEvent(
-            id=new_ulid(now),
-            ts=now,
-            kind="human_note",
-            trust="owner",
-            payload=HumanNotePayload(
-                text=f"[Approval Rejected {approval_id}] ({ticket.action_type}) {clean_reason}"
-            ),
-        )
-        self.log_store.append(note_event, force=False)
-        self.index_db.upsert(note_event)
+        if clean_reason:
+            note_event = LogEvent(
+                id=new_ulid(now),
+                ts=now,
+                kind="human_note",
+                trust="owner",
+                payload=HumanNotePayload(
+                    text=f"[Approval Rejected {approval_id}] ({ticket.action_type}) {clean_reason}"
+                ),
+            )
+            self.log_store.append(note_event, force=False)
+            self.index_db.upsert(note_event)
+        else:
+            self._audit(
+                now=now,
+                action="approval_rejected",
+                detail=f"{ticket.action_type} dismissed without note",
+                related_ids=[approval_id],
+            )
         return rejected
-
-    def update_wiki_patch_contents(
-        self,
-        approval_id: str,
-        *,
-        wiki_dir: Path,
-        edited_contents: Mapping[str, str],
-        now: datetime,
-    ) -> ApprovalTicket:
-        """Apply owner manual edits to a pending wiki_apply_patch ticket and re-lock hash."""
-        tickets = self.load_all()
-        match_idx: int | None = None
-        for idx, t in enumerate(tickets):
-            if t.approval_id == approval_id:
-                match_idx = idx
-                break
-        if match_idx is None:
-            raise ApprovalNotFoundError(f"Approval ticket not found: {approval_id!r}")
-
-        ticket = tickets[match_idx]
-        if ticket.status != "pending":
-            raise ApprovalStateError(
-                f"Approval {approval_id!r} cannot be edited from status {ticket.status!r}."
-            )
-        if now > ticket.expires_at:
-            expired = ticket.model_copy(
-                update={
-                    "status": "expired",
-                    "decided_at": now,
-                    "decision_note": "expired before edit",
-                }
-            )
-            self._replace_ticket(tickets, match_idx, expired)
-            raise ApprovalExpiredError(
-                f"Approval {approval_id!r} expired at {ticket.expires_at.isoformat()}."
-            )
-
-        recomputed_hash = compute_payload_hash(ticket.action_payload)
-        if not hmac.compare_digest(recomputed_hash, ticket.payload_hash):
-            raise ApprovalTamperedError(
-                f"Payload hash mismatch for {approval_id!r}: refusing to edit tampered ticket."
-            )
-
-        payload = ticket.action_payload
-        if not isinstance(payload, WikiPatchActionPayload):
-            raise ApprovalStateError(
-                "Only wiki_apply_patch tickets support content editing "
-                f"(got {ticket.action_type!r})."
-            )
-
-        new_patches = recompile_edited_patches(wiki_dir, payload.patches, edited_contents)
-        new_payload = payload.model_copy(update={"patches": new_patches})
-        new_hash = compute_payload_hash(new_payload)
-
-        preview_parts: list[str] = []
-        if ticket.tainted:
-            preview_parts.append(
-                "[TAINTED INPUT: Contains external_untrusted evidence — verify carefully]"
-            )
-        preview_parts.append(f"Edited by owner at {now.isoformat(timespec='seconds')}")
-        preview_parts.append("\nUnified Diff:")
-        preview_parts.extend(p.unified_diff.rstrip() for p in new_patches if p.unified_diff.strip())
-
-        updated = ticket.model_copy(
-            update={
-                "action_payload": new_payload,
-                "payload_hash": new_hash,
-                "preview": "\n".join(preview_parts),
-            }
-        )
-        self._replace_ticket(tickets, match_idx, updated)
-        self._audit(
-            now=now,
-            action="approval_edited",
-            detail=f"Owner edited {len(edited_contents)} file(s) in {approval_id}",
-            related_ids=[approval_id],
-        )
-        return updated

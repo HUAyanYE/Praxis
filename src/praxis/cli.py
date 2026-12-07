@@ -15,7 +15,6 @@ from rich.table import Table
 
 from praxis.chat import (
     ChatEngine,
-    edit_ticket_in_editor,
     print_approvals_table,
     print_distill_result,
     print_ticket_detail,
@@ -450,26 +449,29 @@ def approvals(
 
 
 @app.command()
-def edit(
+def revise(
     approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending wiki patch ticket")],
-    editor: Annotated[
-        str | None,
-        typer.Option("--editor", help="Override editor command (e.g. 'code --wait' or 'notepad')"),
-    ] = None,
+    instruction: Annotated[str, typer.Argument(help="Owner revision instruction for the Agent")],
 ) -> None:
-    """Open a pending distill draft in your text editor, then recompute diff and payload hash."""
+    """Ask the Agent to revise a pending distill draft per your instruction and emit a new diff."""
     try:
-        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
+        llm = LLMClient(cfg.llm.default)
         queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
-        edit_ticket_in_editor(
-            queue,
-            approval_id,
-            wiki_dir=cfg.paths.wiki_dir,
-            now=now,
-            console=console,
-            configured_editor=editor or cfg.gatekeeper.editor,
+        distiller = Distiller(
+            config=cfg,
+            log_store=log_store,
+            state_store=state_store,
+            wiki_reader=wiki_reader,
+            approval_queue=queue,
+            llm_client=llm,
         )
+        res = asyncio.run(distiller.revise_ticket(approval_id, instruction=instruction, now=now))
+        console.print(f"[green]Revised[/green] (old ticket {approval_id} superseded)")
+        print_distill_result(console, res, now=now)
+        for new_ticket in res.tickets_created:
+            print_ticket_detail(console, new_ticket)
     except Exception as exc:
         _handle_error(exc)
 
@@ -496,17 +498,23 @@ def approve(
 @app.command()
 def reject(
     approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending approval ticket")],
-    reason: Annotated[str, typer.Option("--reason", help="Why this proposal is rejected")],
+    reason: Annotated[
+        str | None,
+        typer.Option("--reason", help="Optional feedback logged as trust=owner into PersonalLog"),
+    ] = None,
 ) -> None:
-    """Reject a pending approval ticket and log owner-trusted feedback to PersonalLog."""
+    """Reject a pending approval ticket (reason optional; logged as owner feedback if given)."""
     try:
         home, cfg, log_store, index_db, _, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
         queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         ticket = queue.reject(approval_id, reason=reason, now=now)
-        console.print(
-            f"[yellow]Rejected:[/yellow] {ticket.approval_id} "
-            f"(logged owner feedback into PersonalLog)"
-        )
+        if reason and reason.strip():
+            console.print(
+                f"[yellow]Rejected:[/yellow] {ticket.approval_id} "
+                f"(logged owner feedback into PersonalLog)"
+            )
+        else:
+            console.print(f"[yellow]Dismissed:[/yellow] {ticket.approval_id}")
     except Exception as exc:
         _handle_error(exc)

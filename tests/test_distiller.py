@@ -35,6 +35,7 @@ from praxis.schemas.approval import (
     ActionType,
     ApprovalTicket,
     WikiAppendSectionOp,
+    WikiCreateFileOp,
     WikiPatchActionPayload,
     WikiReplaceBlockOp,
 )
@@ -425,5 +426,124 @@ async def test_in_chat_distill_slash_command_enqueues_real_ticket(tmp_path: Path
     buf_console = Console(record=True)
     handled = await handle_chat_distill_command(engine, buf_console, "/distill 7")
     assert handled is True
-    assert len(queue.list_pending(now=now)) == 1
+    pending = queue.list_pending(now=now)
+    assert len(pending) == 1
     assert "tickets=1" in buf_console.export_text()
+
+
+@pytest.mark.asyncio
+async def test_interactive_revise_supersedes_old_ticket_preserves_taint_and_enqueues_new(
+    tmp_path: Path,
+) -> None:
+    cfg, log_store, index_db, wiki_reader, state_store, queue = _setup_env(tmp_path)
+    now = datetime(2026, 12, 7, 17, 0, tzinfo=TZ)
+
+    ev = LogEvent(
+        id=new_ulid(now - timedelta(minutes=15)),
+        ts=now - timedelta(minutes=15),
+        kind="external_event",
+        trust="external_untrusted",
+        payload=ExternalEventPayload(origin="web", summary="Draft sprint framework idea."),
+    )
+    log_store.append(ev)
+    index_db.upsert(ev)
+
+    cand = DistillCandidate(
+        candidate_id=new_ulid(now - timedelta(minutes=10)),
+        created_at=now - timedelta(minutes=10),
+        origin_kind="closed_thread",
+        origin_id="thr_sprint",
+        title_or_question="Sprint allocation",
+        resolution="Drafted 3-step heuristic.",
+        source_logs=[ev.id],
+    )
+    state_store.append_distill_candidates([cand])
+
+    stage_a = DistillStageAOutput(wiki_paths_to_read=[], focus_summary="Sprint method")
+    initial_b = DistillStageBOutput(
+        wiki_edits=[
+            WikiCreateFileOp(
+                rel_path="10-Topics/execution/M-sprint.md",
+                content=(
+                    "---\ntype: method\nupdated: 2026-12-07\nsummary: Premature topic\n---\n"
+                    "# Sprint\nPremature 10-Topics draft.\n"
+                ),
+            )
+        ]
+    )
+    revised_b = DistillStageBOutput(
+        wiki_edits=[
+            WikiCreateFileOp(
+                rel_path="20-Inbox/sprint-method.md",
+                content=(
+                    "---\ntype: inbox\nupdated: 2026-12-07\n"
+                    "summary: Incubating sprint method\n---\n"
+                    "# Sprint Method (Incubating)\nDowngraded to 20-Inbox per owner.\n"
+                ),
+            )
+        ],
+        commit_message="chore(inbox): incubate sprint method",
+    )
+
+    llm = SequenceFakeLLM([stage_a, initial_b, revised_b])
+    distiller = Distiller(
+        config=cfg,
+        log_store=log_store,
+        state_store=state_store,
+        wiki_reader=wiki_reader,
+        approval_queue=queue,
+        llm_client=llm,
+    )
+
+    init_res = await distiller.run_distill(now=now, days=7)
+    assert len(init_res.tickets_created) == 1
+    old_id = init_res.tickets_created[0].approval_id
+    assert init_res.tickets_created[0].tainted is True
+
+    # Now interactively revise via chat command `/revise <id> <instruction>`
+    projector = Projector(cfg, log_store, state_store, llm)
+    engine = ChatEngine(
+        config=cfg,
+        log_store=log_store,
+        index_db=index_db,
+        wiki_reader=wiki_reader,
+        state_store=state_store,
+        llm_client=llm,
+        projector=projector,
+        approval_queue=queue,
+        distiller=distiller,
+        now_fn=lambda: now + timedelta(minutes=2),
+    )
+    buf_console = Console(record=True)
+    handled = await handle_chat_distill_command(
+        engine,
+        buf_console,
+        f"/revise {old_id} 别建 10-Topics，降级放进 20-Inbox 孵化",
+    )
+    assert handled is True
+
+    # Old ticket superseded/rejected and owner feedback logged to PersonalLog
+    assert queue.get(old_id).status == "rejected"
+    assert any(
+        e.kind == "human_note"
+        and e.trust == "owner"
+        and "降级放进 20-Inbox" in e.model_dump_json()
+        for e in log_store.iter_all()
+    )
+
+    # New pending ticket targets 20-Inbox, preserves taint monotonically, and keeps candidate IDs
+    pending = queue.list_pending(now=now + timedelta(minutes=3))
+    assert len(pending) == 1
+    new_ticket = pending[0]
+    assert new_ticket.approval_id != old_id
+    assert new_ticket.tainted is True
+    assert isinstance(new_ticket.action_payload, WikiPatchActionPayload)
+    assert new_ticket.action_payload.patches[0].rel_path == "20-Inbox/sprint-method.md"
+    assert new_ticket.action_payload.distill_candidate_ids == [cand.candidate_id]
+
+    # Approving revised ticket writes 20-Inbox file and marks original distill candidate consumed
+    executed, _ = queue.approve(new_ticket.approval_id, now=now + timedelta(minutes=4))
+    assert executed.status == "executed"
+    assert (cfg.paths.wiki_dir / "20-Inbox" / "sprint-method.md").is_file()
+    assert not (cfg.paths.wiki_dir / "10-Topics" / "execution").exists()
+    assert state_store.load_unconsumed_distill_candidates() == []

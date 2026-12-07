@@ -8,13 +8,14 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, ConfigDict, Field
 
 from praxis.config import PraxisConfig
-from praxis.errors import PathTraversalError, WikiPatchError
+from praxis.errors import ApprovalStateError, PathTraversalError, WikiPatchError
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext, evaluate_policy
 from praxis.gatekeeper.wiki_patcher import compile_ops
 from praxis.llm.client import LLMClientProtocol
 from praxis.schemas.approval import (
     ApprovalTicket,
+    CompiledWikiPatch,
     WikiEditOp,
     WikiPatchActionPayload,
 )
@@ -56,6 +57,22 @@ STAGE_B_SYSTEM_PROMPT = """你是 Praxis 的 L2 → L3 知识蒸馏引擎（Stag
      并优先用 `replace_block` 就地修订旧观点，而非只在文末 `append_section` 堆砌矛盾内容。
    - `new_evidence_log_id` 必须是本次输入日志中真实存在的 26 位 ULID，严禁编造！
 5. **宁缺毋滥**：如果没有高价值长期沉淀内容，返回空 `wiki_edits`
+   并填写 `nothing_to_distill_reason`。"""
+
+REVISE_SYSTEM_PROMPT = """你是 Praxis 的 L2 → L3 蒸馏草稿修订器。
+用户（owner）刚刚审查了一张待审批的 PersonalWiki 补丁草稿，并给出了明确的修改批注。
+
+任务与红线：
+1. **严格执行用户的批注要求**（例如降级改落 `20-Inbox/`、删改段落、修正逻辑矛盾、改文件名等），
+   彻底吸收改写摩擦，产出可直接签字放行的最终草稿。
+2. **结构化编辑原语（绝不写行号 diff）**：
+   - `create_file`：仅限 `10-Topics/<topic>/*.md` 或 `20-Inbox/*.md`，
+     顶部必须含 3 行 YAML Frontmatter（`type`、`updated`、`summary`）。
+   - `replace_block`：`target_exact` 必须逐字精确拷贝磁盘现有原文中**唯一出现 1 次**的片段。
+   - `append_section`：向已有文件末尾追加段落或表格行。
+   - `delete_file`：严禁删除 `AGENTS.md` 或 `00-Me/*`。
+3. 遵循 `00-Me/principles.md` 深度红线：消除自相矛盾与废话，保留锋利判断与适用边界。
+4. 如果用户批注意味着本次无需写入任何 Wiki 文件，返回空 `wiki_edits`
    并填写 `nothing_to_distill_reason`。"""
 
 
@@ -217,6 +234,7 @@ class Distiller:
     async def _compile_with_single_repair(
         self,
         *,
+        system_prompt: str,
         stage_b_user_prompt: str,
         initial: DistillStageBOutput,
         warnings: list[str],
@@ -227,7 +245,7 @@ class Distiller:
             compile_ops(self.config.paths.wiki_dir, initial.wiki_edits)
             return initial
         except (WikiPatchError, PathTraversalError) as exc:
-            warnings.append(f"Stage B initial compile failed ({exc}); requesting 1x LLM repair.")
+            warnings.append(f"Initial patch compile failed ({exc}); requesting 1x LLM repair.")
             repair_prompt = (
                 f"{stage_b_user_prompt}\n\n"
                 "### PREVIOUS OUTPUT FAILED DETERMINISTIC PATCH COMPILATION\n"
@@ -236,7 +254,7 @@ class Distiller:
                 "and valid 3-field frontmatter for create_file) and return the complete JSON."
             )
             repaired = await self.llm_client.complete_json(
-                system_prompt=STAGE_B_SYSTEM_PROMPT,
+                system_prompt=system_prompt,
                 user_prompt=repair_prompt,
                 response_model=DistillStageBOutput,
                 temperature=0.0,
@@ -327,6 +345,7 @@ class Distiller:
             temperature=0.0,
         )
         stage_b_out = await self._compile_with_single_repair(
+            system_prompt=STAGE_B_SYSTEM_PROMPT,
             stage_b_user_prompt=stage_b_prompt,
             initial=stage_b_res.parsed,
             warnings=warnings,
@@ -429,6 +448,184 @@ class Distiller:
             tickets_created=tickets_created,
             belief_conflicts=verified_conflicts,
             tainted=taint.tainted,
+            warnings=warnings,
+            nothing_to_distill_reason=None,
+        )
+
+    async def revise_ticket(
+        self,
+        approval_id: str,
+        *,
+        instruction: str,
+        now: datetime,
+    ) -> DistillResult:
+        """Revise a pending wiki_apply_patch ticket using owner instruction and re-enqueue."""
+        clean_instruction = instruction.strip()
+        if not clean_instruction:
+            raise ValueError("Revision instruction must not be empty.")
+
+        orig_ticket = self.approval_queue.verify_pending_unmodified(approval_id, now=now)
+        orig_payload = orig_ticket.action_payload
+        if not isinstance(orig_payload, WikiPatchActionPayload):
+            raise ApprovalStateError(
+                "Only wiki_apply_patch tickets support interactive revision "
+                f"(got {orig_ticket.action_type!r})."
+            )
+
+        resident = self.wiki_reader.load_resident_files()
+        available_files = self.wiki_reader.list_markdown_files()
+        warnings: list[str] = []
+        read_files: list[str] = []
+
+        prompt_parts: list[str] = []
+        if resident.get("00-Me/principles.md", "").strip():
+            prompt_parts.append(
+                f"## [Core Principles (00-Me/principles.md)]\n"
+                f"{resident['00-Me/principles.md'].strip()}"
+            )
+        if resident.get("AGENTS.md", "").strip():
+            prompt_parts.append(f"## [Wiki Map (AGENTS.md)]\n{resident['AGENTS.md'].strip()}")
+        prompt_parts.append(
+            "## [All Existing PersonalWiki Markdown Files]\n"
+            + ("\n".join(f"- {p}" for p in available_files) or "(none)")
+        )
+
+        # Include current disk contents of any existing files touched by the original draft
+        for patch in orig_payload.patches:
+            if patch.op in ("modify", "delete"):
+                try:
+                    disk_text = self.wiki_reader.read_file(patch.rel_path)
+                    read_files.append(patch.rel_path)
+                    prompt_parts.append(
+                        f"## [Current Disk Wiki File: {patch.rel_path}]\n{disk_text}"
+                    )
+                except (PathTraversalError, FileNotFoundError) as exc:
+                    warnings.append(f"Could not read existing file {patch.rel_path!r}: {exc}")
+
+        draft_lines: list[str] = [
+            f"## [Original Draft Ticket {orig_ticket.approval_id}]",
+            f"Reason: {orig_ticket.reason}",
+        ]
+        for patch in orig_payload.patches:
+            draft_lines.append(f"\n### Patch: {patch.op} {patch.rel_path}")
+            if patch.new_content is not None:
+                draft_lines.append(patch.new_content.rstrip())
+            else:
+                draft_lines.append(patch.unified_diff.rstrip())
+        prompt_parts.append("\n".join(draft_lines))
+        prompt_parts.append(
+            f"## [Owner Revision Instruction (Authoritative, trust=owner)]\n{clean_instruction}"
+        )
+
+        user_prompt = "\n\n".join(prompt_parts)
+        res = await self.llm_client.complete_json(
+            system_prompt=REVISE_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_model=DistillStageBOutput,
+            temperature=0.0,
+        )
+        revised_out = await self._compile_with_single_repair(
+            system_prompt=REVISE_SYSTEM_PROMPT,
+            stage_b_user_prompt=user_prompt,
+            initial=res.parsed,
+            warnings=warnings,
+        )
+
+        valid_log_ids = set(orig_payload.source_logs)
+        verified_conflicts = [
+            c for c in revised_out.belief_conflicts if c.new_evidence_log_id in valid_log_ids
+        ]
+
+        if not revised_out.wiki_edits:
+            self.approval_queue.reject(
+                approval_id,
+                reason=f"[Revised -> Dropped] {clean_instruction}",
+                now=now,
+            )
+            return DistillResult(
+                wiki_files_read=read_files,
+                tickets_created=[],
+                belief_conflicts=verified_conflicts,
+                tainted=orig_ticket.tainted,
+                warnings=warnings,
+                nothing_to_distill_reason=(
+                    revised_out.nothing_to_distill_reason
+                    or "Revised draft dropped all Wiki edits per owner instruction."
+                ),
+            )
+
+        grouped_ops: dict[str, list[WikiEditOp]] = defaultdict(list)
+        for op in revised_out.wiki_edits:
+            grouped_ops[ticket_group_key(op.rel_path)].append(op)
+
+        # Compile ALL groups BEFORE superseding the original ticket so failures leave original safe
+        prepared: list[tuple[str, list[CompiledWikiPatch], list[BeliefConflict]]] = []
+        for group, group_ops in grouped_ops.items():
+            denied_paths = [
+                op.rel_path
+                for op in group_ops
+                if evaluate_policy(
+                    "wiki_apply_patch",
+                    op.rel_path,
+                    tainted=orig_ticket.tainted,
+                    auto_allow_clean_inbox_write=self.config.gatekeeper.auto_allow_clean_inbox_write,
+                )
+                == "deny"
+            ]
+            if denied_paths:
+                warnings.append(
+                    f"Policy denied revised wiki_apply_patch for group {group!r}: {denied_paths}"
+                )
+                continue
+            compiled_patches = compile_ops(self.config.paths.wiki_dir, group_ops)
+            group_files = {p.rel_path for p in compiled_patches}
+            group_conflicts = [
+                c
+                for c in verified_conflicts
+                if c.wiki_rel_path.replace("\\", "/") in group_files
+                or ticket_group_key(c.wiki_rel_path) == group
+            ]
+            prepared.append((group, compiled_patches, group_conflicts))
+
+        if not prepared:
+            raise WikiPatchError("Revised draft produced no policy-permitted compilable patches.")
+
+        # Supersede original ticket and log owner revision feedback
+        self.approval_queue.reject(
+            approval_id,
+            reason=f"[Revised] {clean_instruction}",
+            now=now,
+        )
+
+        tickets_created: list[ApprovalTicket] = []
+        for group, compiled_patches, group_conflicts in prepared:
+            commit_msg = f"{revised_out.commit_message} [{group}]"[:160]
+            action_payload = WikiPatchActionPayload(
+                patches=compiled_patches,
+                commit_message=commit_msg,
+                source_logs=list(orig_payload.source_logs),
+                distill_candidate_ids=list(orig_payload.distill_candidate_ids),
+            )
+            preview = _format_preview(
+                group=group,
+                diffs=[p.unified_diff for p in compiled_patches],
+                conflicts=group_conflicts,
+                tainted=orig_ticket.tainted,
+            )
+            ticket = self.approval_queue.enqueue(
+                action_payload=action_payload,
+                preview=preview,
+                reason=f"Revised from {approval_id} for {group} ({len(compiled_patches)} file(s))",
+                tainted=orig_ticket.tainted,
+                now=now,
+            )
+            tickets_created.append(ticket)
+
+        return DistillResult(
+            wiki_files_read=read_files,
+            tickets_created=tickets_created,
+            belief_conflicts=verified_conflicts,
+            tainted=orig_ticket.tainted,
             warnings=warnings,
             nothing_to_distill_reason=None,
         )
