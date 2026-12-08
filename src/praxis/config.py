@@ -54,6 +54,14 @@ class LLMProviderConfig(BaseModel):
     max_completion_tokens: int = Field(default=65_536, ge=256)
     max_retries: int = Field(default=2, ge=0, le=5)
     supports_json_schema: bool = False
+    input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
+
+    def estimate_cost_usd(self, prompt_tokens: int, completion_tokens: int) -> float:
+        return (
+            (prompt_tokens / 1_000_000.0) * self.input_cost_per_1m_usd
+            + (completion_tokens / 1_000_000.0) * self.output_cost_per_1m_usd
+        )
 
     def resolve_api_key(self) -> str:
         key = os.environ.get(self.api_key_env, "").strip()
@@ -112,6 +120,126 @@ class DistillerConfig(BaseModel):
     max_wiki_files_per_run: int = Field(default=8, ge=1, le=32)
 
 
+DEFAULT_ENV_PASSTHROUGH: list[str] = [
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOME",
+    "LANG",
+    "PYTHONUTF8",
+]
+
+
+class SoftPauseConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    S: int = Field(default=300, ge=30)
+    M: int = Field(default=900, ge=30)
+    L: int = Field(default=1800, ge=30)
+
+    def for_tier(self, tier: str) -> int:
+        if tier == "S":
+            return self.S
+        if tier == "L":
+            return self.L
+        return self.M
+
+
+class EnvPassthroughConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    allow: list[str] = Field(default_factory=lambda: list(DEFAULT_ENV_PASSTHROUGH))
+
+
+class ExternalBackendConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    executable: str = Field(min_length=1)
+    detached_args: list[str] = Field(default_factory=list[str])
+    interactive_args: list[str] = Field(default_factory=list[str])
+    env_keys: list[str] = Field(default_factory=list[str])
+    skill_mount_dir: str = ".praxis_skills"
+    skill_dir_prefix: str = ""
+    role_extra_args: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
+    input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    capabilities: list[str] = Field(default_factory=list[str])
+
+    @field_validator("skill_mount_dir")
+    @classmethod
+    def _validate_skill_mount_dir(cls, value: str) -> str:
+        norm = value.replace("\\", "/").strip().strip("/")
+        if not norm or norm.startswith("/") or ":" in norm:
+            raise ValueError(f"Invalid skill_mount_dir: {value!r}")
+        parts = [p for p in norm.split("/") if p]
+        if ".." in parts or ".git" in parts:
+            raise ValueError(f"Disallowed segment in skill_mount_dir: {value!r}")
+        return "/".join(parts)
+
+
+class ContainerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    default_image: str = "python:3.12-slim"
+
+
+def _default_worker_backends() -> dict[str, ExternalBackendConfig]:
+    return {
+        "mimocode": ExternalBackendConfig(
+            executable="wsl.exe",
+            detached_args=[
+                "/home/wangfengye/.mimocode/bin/mimo",
+                "run",
+                "-m",
+                "xiaomi/mimo-v2.6-flash",
+                "--format",
+                "json",
+                "--yolo",
+                "{prompt}",
+            ],
+            interactive_args=[
+                "/home/wangfengye/.mimocode/bin/mimo",
+                "-m",
+                "xiaomi/mimo-v2.6-flash",
+                "--trust",
+                "--prompt",
+                "{prompt}",
+            ],
+            env_keys=[],
+            skill_mount_dir=".agents/skills",
+            skill_dir_prefix="praxis-",
+            role_extra_args={
+                "software-engineer": ["--agent", "build"],
+                "code-auditor": ["--agent", "plan"],
+                "red-team": ["--agent", "plan"],
+            },
+            capabilities=[
+                "multi-file-coding",
+                "pytest-verification",
+                "native-agents-skills",
+                "playwright-and-docs",
+            ],
+        ),
+    }
+
+
+class WorkersConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    worktrees_root: Path = Path("~/.praxis/worktrees")
+    hard_ceiling_usd: float = Field(default=5.0, gt=0.0)
+    hard_ceiling_sec: int = Field(default=3600, ge=60)
+    zero_progress_checks: int = Field(default=3, ge=1)
+    zero_progress_interval_sec: int = Field(default=45, ge=1)
+    soft_pause_sec: SoftPauseConfig = Field(default_factory=SoftPauseConfig)
+    env_passthrough: EnvPassthroughConfig = Field(default_factory=EnvPassthroughConfig)
+    backends: dict[str, ExternalBackendConfig] = Field(default_factory=_default_worker_backends)
+    container: ContainerConfig = Field(default_factory=ContainerConfig)
+
+
 class PraxisConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -124,6 +252,7 @@ class PraxisConfig(BaseModel):
     guard: GuardConfig = Field(default_factory=GuardConfig)
     gatekeeper: GatekeeperConfig = Field(default_factory=GatekeeperConfig)
     distiller: DistillerConfig = Field(default_factory=DistillerConfig)
+    workers: WorkersConfig = Field(default_factory=WorkersConfig)
 
     def batch_max_chars(self) -> int:
         return int(
@@ -156,6 +285,30 @@ def distill_queue_path_for(home: Path) -> Path:
 
 def approvals_path_for(home: Path) -> Path:
     return home / "approvals.json"
+
+
+def host_scripts_path_for(home: Path) -> Path:
+    return home / "host-scripts.toml"
+
+
+def telemetry_runs_path_for(home: Path) -> Path:
+    return home / "telemetry" / "runs.jsonl"
+
+
+def roles_dir_for(home: Path) -> Path:
+    return home / "roles"
+
+
+def skills_dir_for(home: Path) -> Path:
+    return home / "skills"
+
+
+def leases_path_for(home: Path) -> Path:
+    return home / "leases.json"
+
+
+def paused_tasks_path_for(home: Path) -> Path:
+    return home / "paused-tasks.json"
 
 
 def load_config(home: Path | None = None) -> PraxisConfig:
@@ -220,4 +373,67 @@ auto_allow_clean_inbox_write = false
 [distiller]
 lookback_days = 7
 max_wiki_files_per_run = 8
+
+[workers]
+worktrees_root = "~/.praxis/worktrees"
+hard_ceiling_usd = 5.0
+hard_ceiling_sec = 3600
+zero_progress_checks = 3
+zero_progress_interval_sec = 45
+
+[workers.soft_pause_sec]
+S = 300
+M = 900
+L = 1800
+
+[workers.env_passthrough]
+allow = [
+  "PATH",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "HOME",
+  "LANG",
+  "PYTHONUTF8",
+]
+
+[workers.backends.mimocode]
+executable = "wsl.exe"
+detached_args = [
+  "/home/wangfengye/.mimocode/bin/mimo",
+  "run",
+  "-m",
+  "xiaomi/mimo-v2.6-flash",
+  "--format",
+  "json",
+  "--yolo",
+  "{{prompt}}",
+]
+interactive_args = [
+  "/home/wangfengye/.mimocode/bin/mimo",
+  "-m",
+  "xiaomi/mimo-v2.6-flash",
+  "--trust",
+  "--prompt",
+  "{{prompt}}",
+]
+env_keys = []
+skill_mount_dir = ".agents/skills"
+skill_dir_prefix = "praxis-"
+capabilities = [
+  "multi-file-coding",
+  "pytest-verification",
+  "native-agents-skills",
+  "playwright-and-docs",
+]
+
+[workers.backends.mimocode.role_extra_args]
+software-engineer = ["--agent", "build"]
+code-auditor = ["--agent", "plan"]
+red-team = ["--agent", "plan"]
+
+[workers.container]
+default_image = "python:3.12-slim"
 '''

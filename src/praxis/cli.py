@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
@@ -25,10 +26,16 @@ from praxis.config import (
     approvals_path_for,
     config_path_for,
     distill_queue_path_for,
+    host_scripts_path_for,
+    leases_path_for,
     load_config,
+    paused_tasks_path_for,
     render_default_config_toml,
     resolve_praxis_home,
+    roles_dir_for,
+    skills_dir_for,
     state_path_for,
+    telemetry_runs_path_for,
 )
 from praxis.errors import (
     ConfigError,
@@ -37,17 +44,37 @@ from praxis.errors import (
     SensitiveDataBlockedError,
 )
 from praxis.gatekeeper.approvals import ActionExecutor, ApprovalQueue
+from praxis.gatekeeper.leases import CapabilityLeaseStore
+from praxis.gatekeeper.policy import TaintContext
 from praxis.gatekeeper.wiki_patcher import apply_patch_payload
 from praxis.llm.client import LLMClient
 from praxis.memory.distiller import Distiller
 from praxis.memory.projector import Projector
-from praxis.schemas.approval import ActionType, ApprovalTicket, WikiPatchActionPayload
+from praxis.schemas.approval import (
+    ActionType,
+    ApprovalTicket,
+    BudgetExtendActionPayload,
+    HostCmdActionPayload,
+    JitEscalateActionPayload,
+    WikiPatchActionPayload,
+)
 from praxis.schemas.log import HumanNotePayload, LogEvent, TrustLevel, extract_searchable_text
+from praxis.schemas.telemetry import TelemetryStore
+from praxis.schemas.worker import SandboxProfile, SizeTier, WorkerBudget, WorkerInvocation
 from praxis.storage.atomic import atomic_write_text
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
 from praxis.storage.state_store import StateStore, dump_state_yaml
 from praxis.storage.wiki_reader import WikiReader
+from praxis.workers.bottlenecks import analyze_bottlenecks
+from praxis.workers.checkpoints import CheckpointStore
+from praxis.workers.runner import WorkerRunner
+from praxis.workers.sandbox import HostGatedSandbox, clean_worktrees, execute_host_cmd_payload
+from praxis.workers.skills import (
+    list_available_roles,
+    list_available_skills,
+    seed_builtin_roles_and_skills,
+)
 
 app = typer.Typer(
     name="praxis",
@@ -55,7 +82,9 @@ app = typer.Typer(
     no_args_is_help=False,
 )
 index_app = typer.Typer(help="Manage disposable derived SQLite FTS5 index.")
+worktree_app = typer.Typer(help="Manage isolated Praxis worker git worktrees.")
 app.add_typer(index_app, name="index")
+app.add_typer(worktree_app, name="worktree")
 
 console = Console()
 
@@ -93,14 +122,58 @@ def _build_approval_queue(
     index_db: IndexDB,
     state_store: StateStore,
 ) -> ApprovalQueue:
+    lease_store = CapabilityLeaseStore(leases_path_for(home))
+    checkpoint_store = CheckpointStore(paused_tasks_path_for(home))
+    tz = cfg.timezone.zoneinfo()
+
     def _exec_wiki_patch(ticket: ApprovalTicket) -> str:
         payload = ticket.action_payload
         if not isinstance(payload, WikiPatchActionPayload):
             raise TypeError(f"Expected WikiPatchActionPayload, got {type(payload).__name__}")
         return apply_patch_payload(cfg.paths.wiki_dir, payload)
 
+    def _exec_host_cmd(ticket: ApprovalTicket) -> str:
+        payload = ticket.action_payload
+        if not isinstance(payload, HostCmdActionPayload):
+            raise TypeError(f"Expected HostCmdActionPayload, got {type(payload).__name__}")
+        return execute_host_cmd_payload(payload)
+
+    def _exec_budget_extend(ticket: ApprovalTicket) -> str:
+        payload = ticket.action_payload
+        if not isinstance(payload, BudgetExtendActionPayload):
+            raise TypeError(f"Expected BudgetExtendActionPayload, got {type(payload).__name__}")
+        updated = checkpoint_store.apply_budget_extension(
+            payload.task_id,
+            add_soft_sec=payload.add_soft_sec,
+            new_hard_ceiling_usd=payload.new_hard_ceiling_usd,
+        )
+        return (
+            f"task={payload.task_id} extended to "
+            f"soft_pause={updated.invocation.budget.soft_pause_sec}s "
+            f"(run `praxis resume {payload.task_id}`)"
+        )
+
+    def _exec_jit_escalate(ticket: ApprovalTicket) -> str:
+        payload = ticket.action_payload
+        if not isinstance(payload, JitEscalateActionPayload):
+            raise TypeError(f"Expected JitEscalateActionPayload, got {type(payload).__name__}")
+        lease = lease_store.grant(
+            task_id=payload.task_id,
+            capability=payload.requested_capability,
+            approval_id=ticket.approval_id,
+            duration_sec=payload.duration_sec,
+            now=datetime.now(tz),
+        )
+        return (
+            f"lease={lease.lease_id} cap={lease.capability} "
+            f"expires={lease.expires_at.isoformat(timespec='seconds')}"
+        )
+
     executors: dict[ActionType, ActionExecutor] = {
         "wiki_apply_patch": _exec_wiki_patch,
+        "host_cmd": _exec_host_cmd,
+        "budget_extend": _exec_budget_extend,
+        "jit_escalate": _exec_jit_escalate,
     }
     return ApprovalQueue(
         approvals_path=approvals_path_for(home),
@@ -130,6 +203,20 @@ def main(ctx: typer.Context) -> None:
             approval_queue=approval_queue,
             llm_client=llm,
         )
+        host_sandbox = HostGatedSandbox(
+            host_scripts_path=host_scripts_path_for(home),
+            approval_queue=approval_queue,
+        )
+        worker_runner = _build_worker_runner(
+            home,
+            cfg,
+            log_store,
+            index_db,
+            wiki_reader,
+            state_store,
+            approval_queue=approval_queue,
+            host_sandbox=host_sandbox,
+        )
         engine = ChatEngine(
             config=cfg,
             log_store=log_store,
@@ -140,6 +227,8 @@ def main(ctx: typer.Context) -> None:
             projector=projector,
             approval_queue=approval_queue,
             distiller=distiller,
+            worker_runner=worker_runner,
+            host_sandbox=host_sandbox,
         )
         asyncio.run(run_interactive_chat(engine, console))
     except Exception as exc:
@@ -187,6 +276,11 @@ def init(
             initial_state = state_store.load_state(now=now)
             state_store.save_state(initial_state)
             console.print(f"[green]Created L1 state:[/green] {state_store.state_path}")
+
+        roles_dir = roles_dir_for(home)
+        skills_dir = skills_dir_for(home)
+        seed_builtin_roles_and_skills(roles_dir, skills_dir)
+        console.print(f"[green]Initialized roles & skills:[/green] {roles_dir} | {skills_dir}")
     except Exception as exc:
         _handle_error(exc)
 
@@ -417,6 +511,42 @@ def distill(
         )
         res = asyncio.run(distiller.run_distill(now=now, days=days))
         print_distill_result(console, res, now=now)
+
+        # Deterministic weekly Top-N worker bottleneck report (0 LLM cost)
+        lookback = days if days is not None else cfg.distiller.lookback_days
+        telemetry_store = TelemetryStore(telemetry_runs_path_for(home))
+        report = analyze_bottlenecks(
+            telemetry_store=telemetry_store,
+            log_store=log_store,
+            now=now,
+            days=lookback,
+            small_soft_pause_sec=cfg.workers.soft_pause_sec.S,
+        )
+        if report.total_runs > 0:
+            console.print(
+                f"\n[bold cyan]Worker Bottleneck Diagnostics "
+                f"(last {lookback}d, total={report.total_runs})[/bold cyan]"
+            )
+            if report.top_by_active_sec:
+                console.print("  [bold]Top Slowest (active_sec):[/bold]")
+                for e in report.top_by_active_sec:
+                    console.print(
+                        f"    - {e.task_id} [{e.backend}/{e.est_tier}] "
+                        f"{e.active_sec:.1f}s \\${e.cost_usd:.2f} ({e.outcome}) {e.summary}"
+                    )
+            if report.small_tier_overruns:
+                console.print("  [bold yellow]S-Tier Overruns:[/bold yellow]")
+                for e in report.small_tier_overruns:
+                    console.print(
+                        f"    - {e.task_id} [{e.backend}] {e.active_sec:.1f}s "
+                        f"> {cfg.workers.soft_pause_sec.S}s | {e.summary}"
+                    )
+            if report.aborted_loops:
+                console.print("  [bold red]Aborted Loops:[/bold red]")
+                for e in report.aborted_loops:
+                    console.print(
+                        f"    - {e.task_id} [{e.backend}] {e.active_sec:.1f}s | {e.summary}"
+                    )
     except Exception as exc:
         _handle_error(exc)
 
@@ -516,5 +646,401 @@ def reject(
             )
         else:
             console.print(f"[yellow]Dismissed:[/yellow] {ticket.approval_id}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+def _build_worker_runner(
+    home: Path,
+    cfg: PraxisConfig,
+    log_store: LogStore,
+    index_db: IndexDB,
+    wiki_reader: WikiReader,
+    state_store: StateStore,
+    *,
+    approval_queue: ApprovalQueue | None = None,
+    host_sandbox: HostGatedSandbox | None = None,
+) -> WorkerRunner:
+    llm = LLMClient(cfg.llm.default)
+    projector = Projector(cfg, log_store, state_store, llm)
+    queue = (
+        approval_queue
+        if approval_queue is not None
+        else _build_approval_queue(home, cfg, log_store, index_db, state_store)
+    )
+    telemetry_store = TelemetryStore(telemetry_runs_path_for(home))
+    lease_store = CapabilityLeaseStore(leases_path_for(home))
+    checkpoint_store = CheckpointStore(paused_tasks_path_for(home))
+    resolved_host_sb = (
+        host_sandbox
+        if host_sandbox is not None
+        else HostGatedSandbox(
+            host_scripts_path=host_scripts_path_for(home),
+            approval_queue=queue,
+        )
+    )
+    return WorkerRunner(
+        config=cfg,
+        log_store=log_store,
+        index_db=index_db,
+        wiki_reader=wiki_reader,
+        state_store=state_store,
+        approval_queue=queue,
+        telemetry_store=telemetry_store,
+        llm_client=llm,
+        projector=projector,
+        roles_dir=roles_dir_for(home),
+        skills_dir=skills_dir_for(home),
+        lease_store=lease_store,
+        checkpoint_store=checkpoint_store,
+        host_sandbox=resolved_host_sb,
+    )
+
+
+def _make_cli_jit_callback(
+    queue: ApprovalQueue,
+    cfg: PraxisConfig,
+) -> Callable[[ApprovalTicket], Awaitable[bool]]:
+    async def _prompt(ticket: ApprovalTicket) -> bool:
+        print_ticket_detail(console, ticket)
+        try:
+            ans = console.input(
+                "[bold yellow]Approve this JIT escalation? [y/N]: [/bold yellow]"
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        now = datetime.now(cfg.timezone.zoneinfo())
+        if ans.lower() not in ("y", "yes"):
+            queue.reject(ticket.approval_id, reason="Denied interactively", now=now)
+            return False
+        queue.approve(ticket.approval_id, now=now)
+        return True
+
+    return _prompt
+
+
+@app.command("run")
+def run_worker(
+    backend: Annotated[str, typer.Option("--backend", help="Worker backend name")],
+    spec: Annotated[str, typer.Option("--spec", help="Task specification prompt")],
+    repo: Annotated[Path | None, typer.Option("--repo", help="Target Git repository path")] = None,
+    role: Annotated[str | None, typer.Option("--role", help="Optional expert role profile")] = None,
+    skill: Annotated[
+        list[str] | None,
+        typer.Option("--skill", help="Extra authorized skill name (repeatable)"),
+    ] = None,
+    tier: Annotated[SizeTier, typer.Option("--tier", help="Estimated size tier (S/M/L)")] = "M",
+    sandbox: Annotated[
+        SandboxProfile,
+        typer.Option("--sandbox", help="Sandbox tier profile"),
+    ] = "worktree_native",
+) -> None:
+    """Dispatch a detached headless Ephemeral Worker with automatic Exit Hook Squash Merge."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+        budget = WorkerBudget(
+            est_tier=tier,
+            soft_pause_sec=cfg.workers.soft_pause_sec.for_tier(tier),
+            hard_ceiling_usd=cfg.workers.hard_ceiling_usd,
+            hard_ceiling_sec=cfg.workers.hard_ceiling_sec,
+        )
+        inv = WorkerInvocation(
+            task_id=new_ulid(now),
+            mode="detached",
+            role_profile=role,
+            extra_skills=list(skill or []),
+            backend=backend,
+            sandbox_profile=sandbox,
+            target_repo=repo,
+            spec=spec,
+            budget=budget,
+        )
+        ret = asyncio.run(
+            runner.run(
+                inv,
+                on_jit_escalate=_make_cli_jit_callback(runner.approval_queue, cfg),
+            )
+        )
+        console.print(
+            f"[bold]Task:[/bold] {ret.task_id} | [bold]Status:[/bold] {ret.status} | "
+            f"[bold]Active:[/bold] {ret.active_sec:.1f}s | [bold]Trust:[/bold] {ret.trust}"
+        )
+        if ret.worktree_path is not None:
+            console.print(f"[dim]Worktree: {ret.worktree_path}[/dim]")
+        if ret.approval_id is not None:
+            console.print(
+                f"[yellow]Paused pending approval:[/yellow] {ret.approval_id}\n"
+                f"Approve with `praxis approve {ret.approval_id}`, "
+                f"then continue with `praxis resume {ret.task_id}`."
+            )
+        console.print(ret.summary)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def resume(
+    task_id: Annotated[str, typer.Argument(help="26-char ULID of a soft-paused worker task")],
+) -> None:
+    """Resume a soft-paused worker from its preserved worktree after budget_extend approval."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+        ret = asyncio.run(
+            runner.resume(
+                task_id,
+                on_jit_escalate=_make_cli_jit_callback(runner.approval_queue, cfg),
+            )
+        )
+        console.print(
+            f"[green]Resumed task finished:[/green] {ret.task_id} | status={ret.status} | "
+            f"active={ret.active_sec:.1f}s | cost=\\${ret.cost_usd:.4f}"
+        )
+        console.print(ret.summary)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def web(
+    query: Annotated[str, typer.Argument(help="Public web query (no private 00-Me data exposed)")],
+) -> None:
+    """Dispatch an isolated web_readonly researcher sub-worker (roles/web-researcher.md)."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+        inv = WorkerInvocation(
+            task_id=new_ulid(now),
+            mode="detached",
+            role_profile="roles/web-researcher.md",
+            backend="inhouse_subagent",
+            sandbox_profile="web_readonly",
+            spec=query,
+            budget=WorkerBudget(
+                est_tier="S",
+                soft_pause_sec=cfg.workers.soft_pause_sec.S,
+                hard_ceiling_usd=cfg.workers.hard_ceiling_usd,
+                hard_ceiling_sec=cfg.workers.hard_ceiling_sec,
+            ),
+        )
+        ret = asyncio.run(runner.run(inv, run_projector=False))
+        console.print(
+            f"[bold cyan]Web Research ({ret.task_id}, {ret.active_sec:.1f}s, "
+            f"trust={ret.trust}):[/bold cyan]"
+        )
+        console.print(ret.summary)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("host-run")
+def host_run(
+    script_name: Annotated[str, typer.Argument(help="Registered script name in host-scripts.toml")],
+    arg: Annotated[
+        list[str] | None,
+        typer.Option("--arg", help="Key=value argument (repeatable)"),
+    ] = None,
+    cwd: Annotated[Path | None, typer.Option("--cwd", help="Working directory")] = None,
+) -> None:
+    """Invoke a Tier-3 host_gated whitelisted script (auto-enqueues approval when required)."""
+    try:
+        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        host_sb = HostGatedSandbox(
+            host_scripts_path=host_scripts_path_for(home),
+            approval_queue=queue,
+        )
+        kv_args: dict[str, str] = {}
+        for pair in arg or []:
+            if "=" not in pair:
+                raise ValueError(f"Invalid --arg {pair!r}: expected key=value.")
+            k, v = pair.split("=", 1)
+            kv_args[k] = v
+        out = host_sb.invoke(
+            script_name=script_name,
+            args=kv_args,
+            cwd=cwd or Path.cwd(),
+            taint=TaintContext(),
+            now=now,
+        )
+        if isinstance(out, ApprovalTicket):
+            console.print(
+                f"[yellow]Enqueued host_cmd approval:[/yellow] {out.approval_id}\n"
+                f"{out.preview}\n"
+                f"Run `praxis approve {out.approval_id}` to execute."
+            )
+            return
+        console.print(f"[green]Host script succeeded:[/green] {out}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command()
+def attach(
+    backend: Annotated[str, typer.Option("--backend", help="External CLI backend name")],
+    repo: Annotated[Path, typer.Option("--repo", help="Target Git repository path")],
+    role: Annotated[str | None, typer.Option("--role", help="Optional expert role profile")] = None,
+    skill: Annotated[
+        list[str] | None,
+        typer.Option("--skill", help="Extra authorized skill name (repeatable)"),
+    ] = None,
+    spec: Annotated[str, typer.Option("--spec", help="Initial task spec")] = "Interactive session",
+    tier: Annotated[SizeTier, typer.Option("--tier", help="Estimated size tier (S/M/L)")] = "M",
+) -> None:
+    """Create isolated worktree, attach foreground CLI (zero PTY), and run Exit Hook on exit."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+        budget = WorkerBudget(
+            est_tier=tier,
+            soft_pause_sec=cfg.workers.soft_pause_sec.for_tier(tier),
+            hard_ceiling_usd=cfg.workers.hard_ceiling_usd,
+            hard_ceiling_sec=cfg.workers.hard_ceiling_sec,
+        )
+        inv = WorkerInvocation(
+            task_id=new_ulid(now),
+            mode="interactive_attached",
+            role_profile=role,
+            extra_skills=list(skill or []),
+            backend=backend,
+            sandbox_profile="worktree_native",
+            target_repo=repo,
+            spec=spec,
+            budget=budget,
+        )
+
+        def _prompt_owner_note() -> str:
+            try:
+                return console.input(
+                    "[bold cyan][Praxis Exit Hook] 一句话补充本次关键结论"
+                    "（直接回车跳过，自动基于 git diff 归流）: [/bold cyan]"
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                return ""
+
+        ret = asyncio.run(runner.run(inv, owner_note_provider=_prompt_owner_note))
+        console.print(
+            f"[green]Exit Hook 归流完成[/green] task={ret.task_id} status={ret.status} "
+            f"active={ret.active_sec:.1f}s worktree={ret.worktree_path}"
+        )
+        console.print(ret.summary)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("red-team")
+def red_team(
+    target: Annotated[str, typer.Argument(help="Prompt text or path to file to audit")],
+    repo: Annotated[
+        Path | None,
+        typer.Option("--repo", help="Optional target repo (read-only)"),
+    ] = None,
+) -> None:
+    """Launch isolated in-house read-only red-team auditor (roles/red-team.md)."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+
+        maybe_file = Path(target)
+        if maybe_file.is_file():
+            file_body = maybe_file.read_text(encoding="utf-8", errors="replace")[:14_000]
+            spec_text = f"Red-team audit of file `{maybe_file.name}`:\n\n{file_body}"
+        else:
+            spec_text = target
+
+        inv = WorkerInvocation(
+            task_id=new_ulid(now),
+            mode="detached",
+            role_profile="roles/red-team.md",
+            backend="inhouse_subagent",
+            sandbox_profile="tool_readonly",
+            target_repo=repo,
+            spec=spec_text,
+            budget=WorkerBudget(
+                est_tier="S",
+                soft_pause_sec=cfg.workers.soft_pause_sec.S,
+                hard_ceiling_usd=cfg.workers.hard_ceiling_usd,
+                hard_ceiling_sec=cfg.workers.hard_ceiling_sec,
+            ),
+        )
+        ret = asyncio.run(
+            runner.run(
+                inv,
+                on_jit_escalate=_make_cli_jit_callback(runner.approval_queue, cfg),
+            )
+        )
+        console.print(
+            f"[bold magenta]Red-Team Audit ({ret.task_id}, "
+            f"{ret.active_sec:.1f}s):[/bold magenta]"
+        )
+        console.print(ret.summary)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@worktree_app.command("clean")
+def worktree_clean(
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Also remove worktrees with uncommitted changes"),
+    ] = False,
+) -> None:
+    """Safely remove clean (or forced) Praxis worker git worktrees."""
+    try:
+        _, cfg, _, _, _, _ = _build_runtime()
+        removed = clean_worktrees(cfg.workers.worktrees_root, force=force)
+        if not removed:
+            console.print("[dim]No removable Praxis worktrees found.[/dim]")
+            return
+        console.print(f"[green]Removed {len(removed)} worktree(s):[/green] {', '.join(removed)}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("roles")
+def list_roles() -> None:
+    """List unified Role Profiles shared by in-house sub-workers and external workers."""
+    try:
+        home = resolve_praxis_home()
+        roles = list_available_roles(roles_dir_for(home))
+        table = Table(title="Unified Worker Roles")
+        table.add_column("Role", style="bold cyan")
+        table.add_column("Skills", style="green")
+        table.add_column("Source", style="dim")
+        table.add_column("Description")
+        for r in roles:
+            source = "built-in" if r.is_builtin else str(r.source_path)
+            table.add_row(r.name, ", ".join(r.skills) or "-", source, r.description)
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("skills")
+def list_skills() -> None:
+    """List unified Skills available for Role binding and progressive disclosure."""
+    try:
+        home = resolve_praxis_home()
+        skills = list_available_skills(skills_dir_for(home))
+        table = Table(title="Unified Worker Skills")
+        table.add_column("Skill", style="bold cyan")
+        table.add_column("Private", style="yellow")
+        table.add_column("Source", style="dim")
+        table.add_column("Description")
+        for s in skills:
+            source = "built-in" if s.is_builtin else str(s.source_dir)
+            table.add_row(
+                s.name,
+                "yes" if s.contains_private_data else "no",
+                source,
+                s.description,
+            )
+        console.print(table)
     except Exception as exc:
         _handle_error(exc)

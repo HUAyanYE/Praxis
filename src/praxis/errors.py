@@ -80,3 +80,23 @@ class AmbiguousPatchTargetError(WikiPatchError):
 
 class WikiConcurrentEditError(WikiPatchError):
     """Raised when PersonalWiki file changed on disk since patch compilation (base_sha256)."""
+
+
+class SandboxError(PraxisError):
+    """Base error for four-tier sandbox setup or execution."""
+
+
+class SandboxUnavailableError(SandboxError):
+    """Raised when container_isolated Docker runtime is unavailable (never silently degrades)."""
+
+
+class HostScriptError(SandboxError):
+    """Raised when a host_gated script is unregistered, has invalid args, or fails."""
+
+
+class WorkerError(PraxisError):
+    """Base error for Ephemeral Worker scheduling and execution."""
+
+
+class WorkerConfigError(WorkerError):
+    """Raised when a requested worker backend or repository configuration is invalid."""

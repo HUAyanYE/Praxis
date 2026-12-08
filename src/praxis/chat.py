@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
@@ -18,16 +18,21 @@ from rich.table import Table
 from praxis.config import PraxisConfig
 from praxis.errors import PathTraversalError, PraxisError
 from praxis.gatekeeper.approvals import ApprovalQueue
+from praxis.gatekeeper.policy import TaintContext
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_main_epoch_prefix
 from praxis.memory.distiller import Distiller, DistillResult
 from praxis.memory.projector import Projector
 from praxis.schemas.approval import ApprovalTicket
 from praxis.schemas.log import EpochDigestPayload, LogEvent
+from praxis.schemas.worker import WorkerBudget, WorkerInvocation
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
 from praxis.storage.state_store import StateStore
 from praxis.storage.wiki_reader import WikiReader
+from praxis.workers.runner import WorkerRunner
+from praxis.workers.sandbox import HostGatedSandbox
+from praxis.workers.skills import list_available_roles, list_available_skills
 
 MAX_TOOL_ROUNDS_PER_TURN = 8
 OVERLAP_TAIL_TURNS = 3
@@ -98,6 +103,68 @@ READ_ONLY_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+WORKER_DELEGATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_research",
+            "description": (
+                "派发隔离只读公网调研子 Worker（roles/web-researcher.md，物理断本地隐私）"
+                "查询公开事实。严禁在 query 中夹带用户个人隐私、成绩或 00-Me 信息。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "脱敏后的纯公网检索问题（例如：国科大自动化系 2024 2025 复试分数线）"
+                        ),
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_readonly_worker",
+            "description": (
+                "派发隔离本地只读子 Worker（如 red-team 对抗评审或 code-auditor 仓库审计），"
+                "将多步阅读噪音隔离在子内存中，只带回精炼结论。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "spec": {"type": "string", "description": "交给子 Worker 的明确任务与审视焦点"},
+                    "role": {
+                        "type": "string",
+                        "description": (
+                            "统一角色库中的角色名（如 red-team、code-auditor、software-engineer "
+                            "或用户自定义角色），默认 red-team"
+                        ),
+                        "default": "red-team",
+                    },
+                    "skills": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：额外授权给该子 Worker 按需读取的 skill 名称列表",
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "可选：只读挂载的目标本地仓库目录绝对路径",
+                    },
+                },
+                "required": ["spec"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
 class FlushResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -122,6 +189,8 @@ class ChatEngine:
         projector: Projector,
         approval_queue: ApprovalQueue | None = None,
         distiller: Distiller | None = None,
+        worker_runner: WorkerRunner | None = None,
+        host_sandbox: HostGatedSandbox | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
@@ -133,15 +202,23 @@ class ChatEngine:
         self.projector = projector
         self.approval_queue = approval_queue
         self.distiller = distiller
+        self.worker_runner = worker_runner
+        self.host_sandbox = host_sandbox
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
         self.messages: list[dict[str, Any]] = []
         self.user_turns_in_epoch: int = 0
         self.tool_calls_executed: list[str] = []
+        self.taint = TaintContext()
         self._active_draft_path: Path | None = None
         self.start_new_epoch(overlap_messages=[])
 
     def now(self) -> datetime:
         return self._now_fn()
+
+    def active_tools(self) -> list[dict[str, Any]]:
+        if self.worker_runner is None:
+            return list(READ_ONLY_TOOLS)
+        return [*READ_ONLY_TOOLS, *WORKER_DELEGATION_TOOLS]
 
     def start_new_epoch(self, *, overlap_messages: list[dict[str, Any]]) -> None:
         now = self.now()
@@ -160,6 +237,7 @@ class ChatEngine:
         )
         self.messages = [{"role": "system", "content": prefix}, *overlap_messages]
         self.user_turns_in_epoch = 0
+        self.taint = TaintContext()
         self._active_draft_path = None
 
     def _append_draft_turn(self, user_text: str, assistant_text: str) -> None:
@@ -180,7 +258,7 @@ class ChatEngine:
     def approx_epoch_chars(self) -> int:
         return sum(len(str(m.get("content") or "")) for m in self.messages)
 
-    def _execute_readonly_tool(self, name: str, arguments_json: str) -> str:
+    async def _execute_tool(self, name: str, arguments_json: str) -> str:
         self.tool_calls_executed.append(name)
         try:
             args: dict[str, Any] = json.loads(arguments_json) if arguments_json.strip() else {}
@@ -214,6 +292,77 @@ class ChatEngine:
             ]
             return "\n".join(lines)
 
+        if name == "web_research":
+            if self.worker_runner is None:
+                return "[Tool Error] WorkerRunner is not attached; web_research unavailable."
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "[Tool Error] query must not be empty."
+            now = self.now()
+            inv = WorkerInvocation(
+                task_id=new_ulid(now),
+                mode="detached",
+                role_profile="roles/web-researcher.md",
+                backend="inhouse_subagent",
+                sandbox_profile="web_readonly",
+                spec=query,
+                budget=WorkerBudget(
+                    est_tier="S",
+                    soft_pause_sec=self.config.workers.soft_pause_sec.S,
+                    hard_ceiling_usd=self.config.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=self.config.workers.hard_ceiling_sec,
+                ),
+            )
+            ret = await self.worker_runner.run(inv, run_projector=False)
+            self.taint.mark_tainted(f"web_research:{ret.task_id}")
+            return (
+                f"[Web Research | trust=external_untrusted | task={ret.task_id} | "
+                f"active={ret.active_sec:.1f}s]\n{ret.summary}"
+            )
+
+        if name == "delegate_readonly_worker":
+            if self.worker_runner is None:
+                return "[Tool Error] WorkerRunner is not attached."
+            spec = str(args.get("spec") or "").strip()
+            if not spec:
+                return "[Tool Error] spec must not be empty."
+            role = str(args.get("role") or "red-team").strip()
+            raw_skills: object = args.get("skills")
+            extra_skills = (
+                [str(s).strip() for s in cast(list[object], raw_skills) if str(s).strip()]
+                if isinstance(raw_skills, list)
+                else []
+            )
+            repo_raw = str(args.get("repo") or "").strip()
+            repo_path = Path(repo_raw) if repo_raw else None
+            now = self.now()
+            inv = WorkerInvocation(
+                task_id=new_ulid(now),
+                mode="detached",
+                role_profile=role,
+                extra_skills=extra_skills,
+                backend="inhouse_subagent",
+                sandbox_profile="tool_readonly",
+                target_repo=repo_path,
+                spec=spec,
+                budget=WorkerBudget(
+                    est_tier="S",
+                    soft_pause_sec=self.config.workers.soft_pause_sec.S,
+                    hard_ceiling_usd=self.config.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=self.config.workers.hard_ceiling_sec,
+                ),
+            )
+            try:
+                ret = await self.worker_runner.run(inv, run_projector=False)
+            except PraxisError as exc:
+                return f"[Tool Error] {exc}"
+            if ret.trust == "external_untrusted":
+                self.taint.mark_tainted(f"worker:{ret.task_id}")
+            return (
+                f"[Sub-Worker ({role}) | trust={ret.trust} | task={ret.task_id} | "
+                f"active={ret.active_sec:.1f}s]\n{ret.summary}"
+            )
+
         return f"[Tool Error] Unknown tool: {name}"
 
     async def send_user_message(
@@ -224,14 +373,14 @@ class ChatEngine:
         on_reasoning_delta: Callable[[str], None] | None = None,
         on_tool_call: Callable[[str, str], None] | None = None,
     ) -> str:
-        """Process one user turn with optional streaming and read-only tool calls."""
+        """Process one user turn with optional streaming and read-only / worker delegation tools."""
         self.messages.append({"role": "user", "content": text})
         self.user_turns_in_epoch += 1
 
         for _ in range(MAX_TOOL_ROUNDS_PER_TURN):
             turn = await self.llm_client.chat_turn(
                 messages=self.messages,
-                tools=READ_ONLY_TOOLS,
+                tools=self.active_tools(),
                 temperature=0.3,
                 on_text_delta=on_text_delta,
                 on_reasoning_delta=on_reasoning_delta,
@@ -257,7 +406,7 @@ class ChatEngine:
             for tc in turn.tool_calls:
                 if on_tool_call:
                     on_tool_call(tc.name, tc.arguments_json)
-                result_text = self._execute_readonly_tool(tc.name, tc.arguments_json)
+                result_text = await self._execute_tool(tc.name, tc.arguments_json)
                 self.messages.append(
                     {
                         "role": "tool",
@@ -512,15 +661,15 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
 
     console.print(
         Panel.fit(
-            "Praxis 主交互流（只读 + 审批门）已就绪\n"
-            "指令: [bold]/status[/bold] L1  |  "
-            "[bold]/distill [days][/bold] 蒸馏  |  "
-            "[bold]/approvals[/bold] 队列  |  "
-            "[bold]/revise <id> <批注>[/bold]  |  "
-            "[bold]/approve <id>[/bold]  |  "
-            "[bold]/reject <id> [理由][/bold]  |  "
-            "[bold]/flush[/bold] 切帧  |  "
-            "[bold]/exit[/bold] 退出"
+            "Praxis 主交互流（审批门 + 双态 Worker + 隔离联网）已就绪\n"
+            "记忆: [bold]/status[/bold] | [bold]/distill[/bold] | [bold]/rebuild-l1[/bold] | "
+            "[bold]/flush[/bold]\n"
+            "审批: [bold]/approvals[/bold] | [bold]/revise <id> <批注>[/bold] | "
+            "[bold]/approve <id>[/bold] | [bold]/reject <id>[/bold]\n"
+            "执行: [bold]/web <query>[/bold] | [bold]/red-team <目标>[/bold] | "
+            "[bold]/roles[/bold] | [bold]/skills[/bold] | "
+            "[bold]/attach <backend> <repo>[/bold] | [bold]/run[/bold] | "
+            "[bold]/resume <task>[/bold] | [bold]/host <script>[/bold] | [bold]/exit[/bold]"
             f"{pending_line}",
             title="Praxis",
         )
@@ -530,9 +679,344 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
 
 
 KNOWN_SLASH_COMMANDS_HINT = (
-    "/status, /distill [days], /approvals [id], /revise <id> <instruction>, "
-    "/approve <id>, /reject <id> [reason], /flush, /help, /exit"
+    "/status, /distill [days], /rebuild-l1 [days] [apply], "
+    "/approvals [id], /revise <id> <instruction>, /approve <id>, /reject <id> [reason], "
+    "/roles, /skills, /web <query>, /red-team <target>, "
+    "/run <backend> <repo> [--role R] [--skill S] <spec>, "
+    "/attach <backend> <repo> [--role R] [--skill S] [spec], /resume <task_id>, "
+    "/host <script> [k=v ...], /flush, /help, /exit"
 )
+
+
+def parse_external_worker_chat_args(
+    raw: str,
+) -> tuple[str, str, str | None, list[str], str]:
+    """Parse `<backend> <repo> [--role R] [--skill S] [spec...]` keeping Windows paths intact."""
+    role: str | None = None
+    skills: list[str] = []
+    positional: list[str] = []
+    rest = raw.strip()
+    while rest:
+        parts = rest.split(maxsplit=1)
+        tok = parts[0]
+        tail = parts[1].strip() if len(parts) > 1 else ""
+        if tok == "--role":
+            if not tail:
+                raise ValueError("--role 需要指定角色名。")
+            v_parts = tail.split(maxsplit=1)
+            role = v_parts[0]
+            rest = v_parts[1].strip() if len(v_parts) > 1 else ""
+            continue
+        if tok == "--skill":
+            if not tail:
+                raise ValueError("--skill 需要指定技能名。")
+            v_parts = tail.split(maxsplit=1)
+            skills.append(v_parts[0])
+            rest = v_parts[1].strip() if len(v_parts) > 1 else ""
+            continue
+        if len(positional) < 2:
+            positional.append(tok)
+            rest = tail
+            continue
+        break
+    if len(positional) < 2:
+        raise ValueError("参数不足，需要 `<backend> <repo_path> [--role R] [--skill S] [spec]`。")
+    return positional[0], positional[1], role, skills, rest
+
+
+async def handle_chat_worker_command(
+    engine: ChatEngine,
+    console: Console,
+    user_input: str,
+) -> bool:
+    """Handle M4 Worker, Role/Skill, Web Research, Host Script, and calibration slash commands."""
+    exact_cmds = ("/rebuild-l1", "/roles", "/skills")
+    prefixes = ("/web ", "/red-team ", "/run ", "/attach ", "/resume ", "/host ", "/rebuild-l1 ")
+    if not (user_input in exact_cmds or any(user_input.startswith(p) for p in prefixes)):
+        return False
+
+    now = engine.now()
+
+    if user_input == "/rebuild-l1" or user_input.startswith("/rebuild-l1 "):
+        tokens = user_input.split()[1:]
+        days = 14
+        apply_flag = False
+        for tok in tokens:
+            if tok == "apply":
+                apply_flag = True
+            else:
+                try:
+                    days = int(tok)
+                except ValueError:
+                    console.print("[yellow]用法: /rebuild-l1 [days] [apply][/yellow]")
+                    return True
+        status = Status(f"[dim]正在重放近 {days} 天 PersonalLog 校准 L1...[/dim]", console=console)
+        status.start()
+        try:
+            res = await engine.projector.rebuild_l1(now=now, days=days, apply=apply_flag)
+        except Exception as exc:
+            status.stop()
+            console.print(f"[red]校准失败: {exc}[/red]")
+            return True
+        status.stop()
+        console.print(
+            f"Replayed {res.events_replayed} events ({days}d) | "
+            f"diffs={len(res.diffs)} | applied={res.applied}"
+        )
+        for d in res.diffs:
+            console.print(f"  [{d.change.upper()}] {d.slot}.{d.item_id}: {d.detail}")
+        if not apply_flag and res.diffs:
+            console.print("[dim]预览模式未写盘；确认无误请执行 `/rebuild-l1 apply`。[/dim]")
+        return True
+
+    if user_input.startswith("/host "):
+        if engine.host_sandbox is None:
+            console.print("[yellow]当前会话未挂载 host_gated 沙箱。[/yellow]")
+            return True
+        tokens = user_input[len("/host ") :].strip().split()
+        if not tokens:
+            console.print("[yellow]用法: /host <script_name> [key=value ...][/yellow]")
+            return True
+        script_name = tokens[0]
+        kv_args: dict[str, str] = {}
+        for tok in tokens[1:]:
+            if "=" not in tok:
+                console.print(f"[yellow]参数格式错误 {tok!r}，应为 key=value[/yellow]")
+                return True
+            k, v = tok.split("=", 1)
+            kv_args[k] = v
+        try:
+            out = engine.host_sandbox.invoke(
+                script_name=script_name,
+                args=kv_args,
+                cwd=Path.cwd(),
+                taint=engine.taint,
+                now=now,
+            )
+            if isinstance(out, ApprovalTicket):
+                console.print(
+                    f"[yellow]高危宿主机脚本已拦截入审批队列:[/yellow] {out.approval_id}\n"
+                    f"[dim]{out.preview}[/dim]\n"
+                    f"确认后执行 `/approve {out.approval_id}`。"
+                )
+            else:
+                console.print(f"[green]执行完成:[/green] {out}")
+        except (PraxisError, ValueError) as exc:
+            console.print(f"[red]宿主机脚本调用失败: {exc}[/red]")
+        return True
+
+    runner = engine.worker_runner
+    if runner is None:
+        console.print("[yellow]当前会话未挂载 WorkerRunner。[/yellow]")
+        return True
+
+    async def _interactive_jit_prompt(ticket: ApprovalTicket) -> bool:
+        print_ticket_detail(console, ticket)
+        try:
+            ans = console.input("[bold yellow]批准本次 JIT 临时提权? [y/N]: [/bold yellow]").strip()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if ans.lower() not in ("y", "yes"):
+            if engine.approval_queue is not None:
+                engine.approval_queue.reject(
+                    ticket.approval_id, reason="Denied in chat", now=engine.now()
+                )
+            return False
+        if engine.approval_queue is None:
+            return False
+        engine.approval_queue.approve(ticket.approval_id, now=engine.now())
+        return True
+
+    try:
+        if user_input == "/roles":
+            roles = list_available_roles(runner.roles_dir)
+            table = Table(title="Unified Worker Roles")
+            table.add_column("Role", style="bold cyan")
+            table.add_column("Skills", style="green")
+            table.add_column("Description")
+            for r in roles:
+                table.add_row(r.name, ", ".join(r.skills) or "-", r.description)
+            console.print(table)
+            return True
+
+        if user_input == "/skills":
+            skills = list_available_skills(runner.skills_dir)
+            table = Table(title="Unified Worker Skills")
+            table.add_column("Skill", style="bold cyan")
+            table.add_column("Private", style="yellow")
+            table.add_column("Description")
+            for s in skills:
+                table.add_row(s.name, "yes" if s.contains_private_data else "no", s.description)
+            console.print(table)
+            return True
+
+        if user_input.startswith("/web "):
+            query = user_input[len("/web ") :].strip()
+            if not query:
+                console.print("[yellow]用法: /web <检索问题>[/yellow]")
+                return True
+            inv = WorkerInvocation(
+                task_id=new_ulid(now),
+                mode="detached",
+                role_profile="roles/web-researcher.md",
+                backend="inhouse_subagent",
+                sandbox_profile="web_readonly",
+                spec=query,
+                budget=WorkerBudget(
+                    est_tier="S",
+                    soft_pause_sec=engine.config.workers.soft_pause_sec.S,
+                    hard_ceiling_usd=engine.config.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=engine.config.workers.hard_ceiling_sec,
+                ),
+            )
+            status = Status("[dim]隔离公网调研子 Worker 检索中...[/dim]", console=console)
+            status.start()
+            ret = await runner.run(inv, run_projector=False)
+            status.stop()
+            engine.taint.mark_tainted(f"web_research:{ret.task_id}")
+            console.print(
+                f"[bold cyan]Web Research ({ret.task_id}, {ret.active_sec:.1f}s, "
+                f"trust={ret.trust}):[/bold cyan]\n{ret.summary}"
+            )
+            return True
+
+        if user_input.startswith("/red-team "):
+            target = user_input[len("/red-team ") :].strip()
+            maybe_file = Path(target)
+            spec_text = (
+                f"Red-team audit of `{maybe_file.name}`:\n\n"
+                f"{maybe_file.read_text(encoding='utf-8', errors='replace')[:14_000]}"
+                if maybe_file.is_file()
+                else target
+            )
+            inv = WorkerInvocation(
+                task_id=new_ulid(now),
+                mode="detached",
+                role_profile="roles/red-team.md",
+                backend="inhouse_subagent",
+                sandbox_profile="tool_readonly",
+                spec=spec_text,
+                budget=WorkerBudget(
+                    est_tier="S",
+                    soft_pause_sec=engine.config.workers.soft_pause_sec.S,
+                    hard_ceiling_usd=engine.config.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=engine.config.workers.hard_ceiling_sec,
+                ),
+            )
+            status = Status("[dim]独立红军评审子 Worker 运行中...[/dim]", console=console)
+            status.start()
+            ret = await runner.run(inv, on_jit_escalate=_interactive_jit_prompt)
+            status.stop()
+            console.print(
+                f"[bold magenta]Red-Team Audit ({ret.task_id}, "
+                f"{ret.active_sec:.1f}s):[/bold magenta]\n{ret.summary}"
+            )
+            return True
+
+        if user_input.startswith("/run "):
+            run_usage = (
+                "[yellow]用法: /run <backend> <repo_path> "
+                "[--role R] [--skill S] <spec>[/yellow]"
+            )
+            try:
+                backend, repo_str, role_opt, extra_skills, spec = parse_external_worker_chat_args(
+                    user_input[len("/run ") :]
+                )
+            except ValueError:
+                console.print(run_usage)
+                return True
+            if not spec:
+                console.print(run_usage)
+                return True
+            inv = WorkerInvocation(
+                task_id=new_ulid(now),
+                mode="detached",
+                role_profile=role_opt,
+                extra_skills=extra_skills,
+                backend=backend,
+                sandbox_profile="worktree_native",
+                target_repo=Path(repo_str),
+                spec=spec,
+                budget=WorkerBudget(
+                    est_tier="M",
+                    soft_pause_sec=engine.config.workers.soft_pause_sec.M,
+                    hard_ceiling_usd=engine.config.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=engine.config.workers.hard_ceiling_sec,
+                ),
+            )
+            ret = await runner.run(inv)
+            console.print(
+                f"[bold]Task:[/bold] {ret.task_id} | [bold]Status:[/bold] {ret.status} | "
+                f"[bold]Active:[/bold] {ret.active_sec:.1f}s"
+            )
+            if ret.approval_id:
+                console.print(
+                    f"[yellow]Paused pending approval:[/yellow] {ret.approval_id} "
+                    f"(先 `/approve {ret.approval_id}` 再 `/resume {ret.task_id}`)"
+                )
+            console.print(ret.summary)
+            return True
+
+        if user_input.startswith("/attach "):
+            try:
+                backend, repo_str, role_opt, extra_skills, spec_raw = (
+                    parse_external_worker_chat_args(user_input[len("/attach ") :])
+                )
+            except ValueError:
+                console.print(
+                    "[yellow]用法: /attach <backend> <repo_path> "
+                    "[--role R] [--skill S] [spec][/yellow]"
+                )
+                return True
+            spec = spec_raw or "Interactive session"
+            inv = WorkerInvocation(
+                task_id=new_ulid(now),
+                mode="interactive_attached",
+                role_profile=role_opt,
+                extra_skills=extra_skills,
+                backend=backend,
+                sandbox_profile="worktree_native",
+                target_repo=Path(repo_str),
+                spec=spec,
+                budget=WorkerBudget(
+                    est_tier="M",
+                    soft_pause_sec=engine.config.workers.soft_pause_sec.M,
+                    hard_ceiling_usd=engine.config.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=engine.config.workers.hard_ceiling_sec,
+                ),
+            )
+
+            def _prompt_note() -> str:
+                try:
+                    return console.input(
+                        "[bold cyan][Praxis Exit Hook] 一句话补充关键结论（回车跳过）: [/bold cyan]"
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    return ""
+
+            ret = await runner.run(inv, owner_note_provider=_prompt_note)
+            console.print(
+                f"[green]Exit Hook 归流完成[/green] task={ret.task_id} status={ret.status} "
+                f"active={ret.active_sec:.1f}s\n{ret.summary}"
+            )
+            return True
+
+        if user_input.startswith("/resume "):
+            task_id = user_input[len("/resume ") :].strip()
+            if not task_id:
+                console.print("[yellow]用法: /resume <task_id>[/yellow]")
+                return True
+            ret = await runner.resume(task_id, on_jit_escalate=_interactive_jit_prompt)
+            console.print(
+                f"[green]已续跑完成[/green] task={ret.task_id} status={ret.status} "
+                f"active={ret.active_sec:.1f}s\n{ret.summary}"
+            )
+            return True
+    except (PraxisError, ValueError) as exc:
+        console.print(f"[red]Worker 操作失败: {exc}[/red]")
+        return True
+
+    return False
 
 
 async def handle_chat_distill_command(
@@ -705,6 +1189,9 @@ async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
             continue
 
         if await handle_chat_distill_command(engine, console, user_input):
+            continue
+
+        if await handle_chat_worker_command(engine, console, user_input):
             continue
 
         if handle_chat_approval_command(engine, console, user_input):
