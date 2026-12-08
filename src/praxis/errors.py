@@ -83,11 +83,11 @@ class WikiConcurrentEditError(WikiPatchError):
 
 
 class SandboxError(PraxisError):
-    """Base error for four-tier sandbox setup or execution."""
+    """Base error for three-tier sandbox setup or execution."""
 
 
 class SandboxUnavailableError(SandboxError):
-    """Raised when container_isolated Docker runtime is unavailable (never silently degrades)."""
+    """Raised when a required sandbox runtime is unavailable (never silently degrades)."""
 
 
 class HostScriptError(SandboxError):

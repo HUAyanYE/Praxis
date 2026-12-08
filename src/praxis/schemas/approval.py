@@ -143,6 +143,32 @@ def compute_payload_hash(payload: ApprovalPayload) -> str:
     return f"sha256:{digest}"
 
 
+def compute_ticket_hash(
+    payload: ApprovalPayload,
+    *,
+    preview: str,
+    tainted: bool,
+    expires_at: datetime,
+    task_id: str | None,
+) -> str:
+    """Compute canonical SHA-256 locking action_payload and immutable ticket metadata."""
+    envelope = {
+        "action_payload": payload.model_dump(mode="json"),
+        "preview": preview,
+        "tainted": tainted,
+        "expires_at": expires_at.isoformat(),
+        "task_id": task_id,
+    }
+    canonical = json.dumps(
+        envelope,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
 def _require_tz_aware(value: datetime, field_name: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"ApprovalTicket.{field_name} must be timezone-aware.")

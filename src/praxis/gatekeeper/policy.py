@@ -6,9 +6,10 @@ import re
 
 from praxis.schemas.approval import ActionType, PolicyDecision
 from praxis.schemas.log import TrustLevel
+from praxis.storage.path_guard import DEFAULT_BLOCKED_SEGMENTS, normalize_segment
 
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
-_FORBIDDEN_SEGMENTS = frozenset({".git", ".obsidian", ".praxis"})
+_FORBIDDEN_SEGMENTS = DEFAULT_BLOCKED_SEGMENTS
 
 
 class TaintContext:
@@ -40,7 +41,9 @@ class TaintContext:
             self.mark_tainted(source_id)
 
 
-def _is_forbidden_resource(target_resource: str) -> bool:
+def _is_forbidden_resource(target_resource: str, *, check_ads: bool = False) -> bool:
+    if "\x00" in target_resource:
+        return True
     normalized = target_resource.replace("\\", "/").strip()
     if not normalized:
         return True
@@ -49,7 +52,9 @@ def _is_forbidden_resource(target_resource: str) -> bool:
     parts = [segment for segment in normalized.split("/") if segment]
     if ".." in parts:
         return True
-    return any(segment.lower() in _FORBIDDEN_SEGMENTS for segment in parts)
+    if check_ads and any(":" in segment for segment in parts):
+        return True
+    return any(normalize_segment(segment) in _FORBIDDEN_SEGMENTS for segment in parts)
 
 
 def evaluate_policy(
@@ -64,18 +69,23 @@ def evaluate_policy(
     normalized = target_resource.replace("\\", "/").strip()
 
     # Rule 1: path traversal, VCS/Obsidian internals, or ~/.praxis secret dir -> deny
-    if _is_forbidden_resource(normalized):
+    if _is_forbidden_resource(normalized, check_ads=(action_type == "wiki_apply_patch")):
         return "deny"
 
     # Rule 2 & 3: PersonalWiki writes
     if action_type == "wiki_apply_patch":
+        clean_parts = [p for p in normalized.split("/") if p and p != "."]
+        if not clean_parts:
+            return "deny"
+        norm_rel = "/".join(clean_parts)
+        lower_rel = norm_rel.lower()
         if (
-            normalized == "AGENTS.md"
-            or normalized.startswith("00-Me/")
-            or normalized.startswith("10-Topics/")
+            lower_rel == "agents.md"
+            or lower_rel.startswith("00-me/")
+            or lower_rel.startswith("10-topics/")
         ):
             return "require_approval"
-        if normalized.startswith("20-Inbox/"):
+        if lower_rel.startswith("20-inbox/"):
             if not tainted and auto_allow_clean_inbox_write:
                 return "allow"
             return "require_approval"

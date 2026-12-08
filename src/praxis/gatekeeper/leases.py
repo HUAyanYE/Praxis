@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from praxis.schemas.log import ULID_RE
-from praxis.storage.atomic import atomic_write_text
+from praxis.storage.atomic import atomic_write_text, file_lock
 from praxis.storage.log_store import new_ulid
 
 RequestedCapability = Literal["network_readonly", "worktree_write", "host_script"]
@@ -47,11 +47,13 @@ class CapabilityLeaseStore:
     def load_all(self) -> list[CapabilityLease]:
         if not self.leases_path.exists():
             return []
-        raw = self.leases_path.read_text(encoding="utf-8").strip()
+        raw = self.leases_path.read_text(encoding="utf-8-sig").strip()
         if not raw:
             return []
-        items = json.loads(raw)
-        return [CapabilityLease.model_validate(item) for item in items]
+        items_obj: object = json.loads(raw)
+        if not isinstance(items_obj, list):
+            return []
+        return [CapabilityLease.model_validate(item) for item in cast(list[Any], items_obj)]
 
     def _save_all(self, leases: list[CapabilityLease]) -> None:
         serialized = json.dumps(
@@ -79,9 +81,10 @@ class CapabilityLeaseStore:
             expires_at=now + timedelta(seconds=duration_sec),
             revoked=False,
         )
-        leases = self.load_all()
-        leases.append(lease)
-        self._save_all(leases)
+        with file_lock(self.leases_path):
+            leases = self.load_all()
+            leases.append(lease)
+            self._save_all(leases)
         return lease
 
     def has_active_lease(
@@ -99,15 +102,16 @@ class CapabilityLeaseStore:
         )
 
     def revoke_task_leases(self, task_id: str) -> int:
-        leases = self.load_all()
-        updated: list[CapabilityLease] = []
-        revoked_count = 0
-        for lease in leases:
-            if lease.task_id == task_id and not lease.revoked:
-                updated.append(lease.model_copy(update={"revoked": True}))
-                revoked_count += 1
-            else:
-                updated.append(lease)
-        if revoked_count > 0:
-            self._save_all(updated)
-        return revoked_count
+        with file_lock(self.leases_path):
+            leases = self.load_all()
+            updated: list[CapabilityLease] = []
+            revoked_count = 0
+            for lease in leases:
+                if lease.task_id == task_id and not lease.revoked:
+                    updated.append(lease.model_copy(update={"revoked": True}))
+                    revoked_count += 1
+                else:
+                    updated.append(lease)
+            if revoked_count > 0:
+                self._save_all(updated)
+            return revoked_count

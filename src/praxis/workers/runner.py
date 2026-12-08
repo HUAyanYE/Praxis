@@ -12,15 +12,21 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from praxis.config import PraxisConfig
-from praxis.errors import WorkerConfigError, WorkerError
+from praxis.errors import SensitiveDataBlockedError, WorkerConfigError, WorkerError
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.leases import CapabilityLeaseStore
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_external_worker_prompt, pack_worker_context
 from praxis.memory.projector import Projector
-from praxis.schemas.log import HumanNotePayload, LogEvent, TrustLevel, WorkerOutcomePayload
+from praxis.schemas.log import (
+    HumanNotePayload,
+    LogEvent,
+    SystemAuditPayload,
+    WorkerOutcomePayload,
+)
 from praxis.schemas.telemetry import RunMetric, RunMetricOutcome, TelemetryStore
 from praxis.schemas.worker import WorkerInvocation, WorkerReturn
+from praxis.storage.atomic import atomic_write_text
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
 from praxis.storage.state_store import StateStore
@@ -39,12 +45,12 @@ from praxis.workers.inhouse import (
     run_inhouse_readonly_worker,
 )
 from praxis.workers.sandbox import (
+    PROMPT_FILENAME,
     ActiveTimer,
     HostGatedSandbox,
     ToolReadonlySandbox,
-    build_container_argv,
     build_sanitized_env,
-    ensure_docker_available,
+    ensure_info_exclude,
     prepare_worktree_native,
 )
 from praxis.workers.skills import (
@@ -53,6 +59,8 @@ from praxis.workers.skills import (
     should_inline_inhouse_skills,
 )
 from praxis.workers.web import WebReadonlySandbox
+
+_LONG_PROMPT_SPILL_THRESHOLD = 6000
 
 EXIT_HOOK_SYSTEM_PROMPT = """你是 Praxis 的 Ephemeral Worker 退出归流器（Exit Hook Squash Merge）。
 请综合任务规格（Spec）、worktree 的真实 git diff 铁证、以及用户的补充结论（如有），
@@ -114,7 +122,6 @@ class WorkerRunner:
         host_sandbox: HostGatedSandbox | None = None,
         now_fn: Callable[[], datetime] | None = None,
         clock_fn: Callable[[], float] | None = None,
-        docker_checker: Callable[[], None] = ensure_docker_available,
         interactive_runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
     ) -> None:
         self.config = config
@@ -134,13 +141,16 @@ class WorkerRunner:
         self.host_sandbox = host_sandbox
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
         self._clock_fn = clock_fn
-        self._docker_checker = docker_checker
         self._interactive_runner = interactive_runner
 
     def _new_timer(self, *, initial_elapsed: float = 0.0) -> ActiveTimer:
         if self._clock_fn is not None:
             return ActiveTimer(clock=self._clock_fn, initial_elapsed=initial_elapsed)
         return ActiveTimer(initial_elapsed=initial_elapsed)
+
+    def _safe_index_upsert(self, ev: LogEvent) -> None:
+        with contextlib.suppress(Exception):
+            self.index_db.upsert(ev)
 
     async def _synthesize_exit_digest(
         self,
@@ -172,11 +182,14 @@ class WorkerRunner:
             return res.parsed
         except Exception:
             fallback_artifacts = git_evidence.changed_files if git_evidence is not None else []
+            tail_excerpt = raw_output.strip()[-800:] if raw_output.strip() else ""
             fallback_summary = (
                 f"Worker {invocation.backend} ({invocation.mode}) finished. "
                 f"Changed files: {', '.join(fallback_artifacts) or 'none'}."
             )
-            return _ExitHookDigest(summary=fallback_summary, artifacts=fallback_artifacts)
+            if tail_excerpt:
+                fallback_summary += f"\nOutput tail:\n{tail_excerpt}"
+            return _ExitHookDigest(summary=fallback_summary[:16_000], artifacts=fallback_artifacts)
 
     async def _finalize_exit_hook(
         self,
@@ -188,6 +201,7 @@ class WorkerRunner:
         role_name: str | None = None,
         skills_used: list[str] | None = None,
         owner_note: str | None = None,
+        base_sha: str = "",
         run_projector: bool = True,
     ) -> WorkerReturn:
         """Mandatory Exit Hook: checkpoint save on pause, or Log + Telemetry + L1."""
@@ -199,36 +213,30 @@ class WorkerRunner:
             and worker_return.approval_id is not None
             and self.checkpoint_store is not None
         ):
+            pause_reason: Literal["budget_extend", "jit_escalate"] = "budget_extend"
+            try:
+                paused_ticket = self.approval_queue.get(worker_return.approval_id)
+                if paused_ticket.action_type == "jit_escalate":
+                    pause_reason = "jit_escalate"
+            except Exception:
+                pass
             self.checkpoint_store.save(
                 PausedTaskCheckpoint(
                     task_id=invocation.task_id,
                     invocation=invocation,
                     worktree_path=worker_return.worktree_path,
+                    base_sha=base_sha,
                     elapsed_sec=round(worker_return.active_sec, 3),
                     cost_usd=worker_return.cost_usd,
                     approval_id=worker_return.approval_id,
                     paused_at=now,
+                    pause_reason=pause_reason,
                     extended=False,
                 )
             )
             return worker_return
 
-        # 1. Owner's own conclusion stays strictly trust="owner"
-        clean_owner_note = (owner_note or "").strip()
-        if clean_owner_note:
-            note_ev = LogEvent(
-                id=new_ulid(now),
-                ts=now,
-                kind="human_note",
-                trust="owner",
-                payload=HumanNotePayload(
-                    text=f"[Worker {invocation.task_id} Owner Note] {clean_owner_note}"
-                ),
-            )
-            self.log_store.append(note_ev, force=False)
-            self.index_db.upsert(note_ev)
-
-        # 2. Worker outcome stays strictly trust="derived" or "external_untrusted"
+        # 1. Worker outcome & telemetry FIRST so a blocked owner_note never drops execution records
         repo_name = invocation.target_repo.name if invocation.target_repo is not None else None
         outcome_ev = LogEvent(
             id=new_ulid(now),
@@ -246,9 +254,8 @@ class WorkerRunner:
             ),
         )
         self.log_store.append(outcome_ev, force=True)
-        self.index_db.upsert(outcome_ev)
+        self._safe_index_upsert(outcome_ev)
 
-        # 3. Independent telemetry row (never pollutes PersonalLog)
         metric = RunMetric(
             task_id=invocation.task_id,
             ts=now,
@@ -266,10 +273,54 @@ class WorkerRunner:
         )
         self.telemetry_store.append(metric)
 
-        # 4. Trigger incremental L1 projection
+        # 2. Owner's own conclusion stays strictly trust="owner"
+        clean_owner_note = (owner_note or "").strip()
+        if clean_owner_note:
+            note_ev = LogEvent(
+                id=new_ulid(now),
+                ts=now,
+                kind="human_note",
+                trust="owner",
+                payload=HumanNotePayload(
+                    text=f"[Worker {invocation.task_id} Owner Note] {clean_owner_note}"
+                ),
+            )
+            try:
+                self.log_store.append(note_ev, force=False)
+                self._safe_index_upsert(note_ev)
+            except SensitiveDataBlockedError as exc:
+                audit_ev = LogEvent(
+                    id=new_ulid(now),
+                    ts=now,
+                    kind="system_audit",
+                    trust="derived",
+                    payload=SystemAuditPayload(
+                        action="owner_note_blocked",
+                        detail=f"Owner note for task {invocation.task_id} blocked by guard: {exc}",
+                        related_ids=[outcome_ev.id],
+                    ),
+                )
+                self.log_store.append(audit_ev, force=True)
+                self._safe_index_upsert(audit_ev)
+
+        # 3. Trigger incremental L1 projection (audit failure instead of silent swallow)
         if run_projector:
-            with contextlib.suppress(Exception):
+            try:
                 await self.projector.project_incremental(now=now, dry_run=False)
+            except Exception as exc:
+                audit_ev = LogEvent(
+                    id=new_ulid(now),
+                    ts=now,
+                    kind="system_audit",
+                    trust="derived",
+                    payload=SystemAuditPayload(
+                        action="exit_hook_projector_failed",
+                        detail=f"L1 projection after worker {invocation.task_id} failed: {exc}",
+                        related_ids=[outcome_ev.id],
+                    ),
+                )
+                self.log_store.append(audit_ev, force=True)
+                self._safe_index_upsert(audit_ev)
 
         return worker_return
 
@@ -285,6 +336,9 @@ class WorkerRunner:
         run_projector: bool = True,
         existing_worktree_path: Path | None = None,
         initial_elapsed_sec: float = 0.0,
+        initial_cost_usd: float = 0.0,
+        append_transcript: bool = False,
+        base_sha: str = "",
         resumed_from_pause: bool = False,
     ) -> WorkerReturn:
         """Dispatch an Ephemeral Worker in its configured sandbox and execute Exit Hook."""
@@ -332,6 +386,7 @@ class WorkerRunner:
                 host_sandbox=self.host_sandbox,
                 lease_store=self.lease_store,
                 warn_char_budget=self.config.l1.warn_char_budget,
+                initial_cost_usd=initial_cost_usd,
                 on_soft_pause=on_soft_pause,
                 on_jit_escalate=on_jit_escalate,
             )
@@ -345,7 +400,7 @@ class WorkerRunner:
                 run_projector=run_projector,
             )
 
-        # --- Path B: External CLI backend in worktree_native or container_isolated ---
+        # --- Path B: External CLI backend in worktree_native ---
         backend_cfg = self.config.workers.backends.get(invocation.backend)
         if backend_cfg is None:
             known = sorted(self.config.workers.backends.keys())
@@ -372,9 +427,7 @@ class WorkerRunner:
         role_name = role_spec.name if role_spec is not None else None
         skill_names = [s.name for s in resolved_skills]
 
-        if invocation.sandbox_profile == "container_isolated":
-            self._docker_checker()
-
+        effective_base_sha = base_sha
         if existing_worktree_path is not None:
             if not existing_worktree_path.is_dir():
                 raise WorkerError(
@@ -407,6 +460,7 @@ class WorkerRunner:
                 skill_dir_prefix=backend_cfg.skill_dir_prefix,
             )
             wt_path = lease.worktree_path
+            effective_base_sha = lease.base_sha
 
         sanitized_env = build_sanitized_env(
             allow_keys=self.config.workers.env_passthrough.allow,
@@ -421,25 +475,22 @@ class WorkerRunner:
             skill_mount_dir=backend_cfg.skill_mount_dir,
             skill_dir_prefix=backend_cfg.skill_dir_prefix,
         )
-        cli_argv = build_external_cli_argv(
+        # Prevent Windows CreateProcessW 32,767-char limit ([WinError 206]) on long prompts
+        argv_prompt = external_prompt
+        if len(external_prompt) > _LONG_PROMPT_SPILL_THRESHOLD:
+            ensure_info_exclude(wt_path, PROMPT_FILENAME)
+            atomic_write_text(wt_path / PROMPT_FILENAME, external_prompt)
+            argv_prompt = (
+                f"Read `{PROMPT_FILENAME}` and `.praxis_context.md` in the current worktree "
+                "and execute the full task specification contained in them."
+            )
+
+        exec_argv = build_external_cli_argv(
             backend_cfg,
             mode=invocation.mode,
-            prompt=external_prompt,
+            prompt=argv_prompt,
             role_name=role_name,
         )
-        if invocation.sandbox_profile == "container_isolated":
-            backend_only_env = build_sanitized_env(
-                allow_keys=(),
-                backend_env_keys=backend_cfg.env_keys,
-            )
-            exec_argv = build_container_argv(
-                worktree_path=wt_path,
-                image=self.config.workers.container.default_image,
-                command_argv=cli_argv,
-                env=backend_only_env,
-            )
-        else:
-            exec_argv = cli_argv
 
         # --- Mode 1: detached headless ---
         if invocation.mode == "detached":
@@ -467,21 +518,33 @@ class WorkerRunner:
                 poll_interval_sec=poll_interval_sec,
                 input_cost_per_1m_usd=backend_cfg.input_cost_per_1m_usd,
                 output_cost_per_1m_usd=backend_cfg.output_cost_per_1m_usd,
+                initial_cost_usd=initial_cost_usd,
+                append_transcript=append_transcript,
             )
-            git_ev = collect_worktree_git_evidence(wt_path)
-            digest = await self._synthesize_exit_digest(
-                invocation=invocation,
-                git_evidence=git_ev,
-                raw_output=proc_res.output_tail,
-                owner_note=None,
-            )
-            summary_text = (
-                f"{digest.summary}\n[{proc_res.reason}]" if proc_res.reason else digest.summary
-            )
+            git_ev = collect_worktree_git_evidence(wt_path, base_sha=effective_base_sha)
+            if proc_res.outcome == "paused":
+                summary_text = (
+                    f"Detached worker {invocation.backend} paused at "
+                    f"active={proc_res.active_sec:.1f}s ({proc_res.reason}). "
+                    f"Changed files so far: {', '.join(git_ev.changed_files) or 'none'}."
+                )
+                artifacts_list = git_ev.changed_files
+            else:
+                digest = await self._synthesize_exit_digest(
+                    invocation=invocation,
+                    git_evidence=git_ev,
+                    raw_output=proc_res.output_tail,
+                    owner_note=None,
+                )
+                summary_text = (
+                    f"{digest.summary}\n[{proc_res.reason}]" if proc_res.reason else digest.summary
+                )
+                artifacts_list = digest.artifacts or git_ev.changed_files
+
             worker_ret = WorkerReturn(
                 task_id=invocation.task_id,
                 status=proc_res.outcome,
-                artifacts=digest.artifacts or git_ev.changed_files,
+                artifacts=artifacts_list,
                 summary=summary_text[:16_000],
                 transcript_ref=proc_res.transcript_ref,
                 trust="external_untrusted",
@@ -497,6 +560,7 @@ class WorkerRunner:
                 model_label=invocation.backend,
                 role_name=role_name,
                 skills_used=skill_names,
+                base_sha=effective_base_sha,
                 run_projector=run_projector,
             )
 
@@ -508,7 +572,7 @@ class WorkerRunner:
             timer=timer,
             runner=self._interactive_runner,
         )
-        git_ev = collect_worktree_git_evidence(wt_path)
+        git_ev = collect_worktree_git_evidence(wt_path, base_sha=effective_base_sha)
         owner_note = owner_note_provider() if owner_note_provider is not None else ""
         digest = await self._synthesize_exit_digest(
             invocation=invocation,
@@ -516,13 +580,14 @@ class WorkerRunner:
             raw_output="",
             owner_note=owner_note,
         )
-        worker_trust: TrustLevel = "derived" if owner_note.strip() else "external_untrusted"
+        # External CLI artifacts remain strictly external_untrusted; owner's own note is logged
+        # separately with trust="owner".
         worker_ret = WorkerReturn(
             task_id=invocation.task_id,
             status="succeeded" if exit_code == 0 else "failed",
             artifacts=digest.artifacts or git_ev.changed_files,
             summary=digest.summary[:16_000],
-            trust=worker_trust,
+            trust="external_untrusted",
             active_sec=timer.elapsed(),
             worktree_path=wt_path,
         )
@@ -534,6 +599,7 @@ class WorkerRunner:
             role_name=role_name,
             skills_used=skill_names,
             owner_note=owner_note,
+            base_sha=effective_base_sha,
             run_projector=run_projector,
         )
 
@@ -547,20 +613,20 @@ class WorkerRunner:
         poll_interval_sec: float = 0.2,
         run_projector: bool = True,
     ) -> WorkerReturn:
-        """Resume a soft-paused worker after its budget_extend approval has been executed."""
+        """Resume a soft-paused worker after its budget_extend or jit_escalate approval."""
         if self.checkpoint_store is None:
             raise WorkerError("CheckpointStore is not configured on WorkerRunner.")
 
         cp = self.checkpoint_store.get(task_id)
         if not cp.extended:
             raise WorkerError(
-                f"Task {task_id!r} is still awaiting budget_extend approval ({cp.approval_id}). "
-                f"Run `praxis approve {cp.approval_id}` first."
+                f"Task {task_id!r} is still awaiting {cp.pause_reason} approval "
+                f"({cp.approval_id}). Run `praxis approve {cp.approval_id}` first."
             )
 
         resumed_inv = cp.invocation
         if cp.worktree_path is not None and cp.worktree_path.is_dir():
-            ev = collect_worktree_git_evidence(cp.worktree_path)
+            ev = collect_worktree_git_evidence(cp.worktree_path, base_sha=cp.base_sha)
             progress_note = (
                 f"{cp.invocation.spec}\n\n"
                 "### Resume Progress Context (Preserved Worktree)\n"
@@ -579,8 +645,13 @@ class WorkerRunner:
             run_projector=run_projector,
             existing_worktree_path=cp.worktree_path,
             initial_elapsed_sec=cp.elapsed_sec,
+            initial_cost_usd=cp.cost_usd,
+            append_transcript=True,
+            base_sha=cp.base_sha,
             resumed_from_pause=True,
         )
         if ret.status != "paused":
             self.checkpoint_store.remove(task_id)
+            if self.lease_store is not None:
+                self.lease_store.revoke_task_leases(task_id)
         return ret

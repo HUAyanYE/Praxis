@@ -132,28 +132,93 @@ def _git_output(cwd: Path, args: Sequence[str], *, preserve_leading: bool = Fals
     return res.stdout.rstrip("\r\n") if preserve_leading else res.stdout.strip()
 
 
+def _read_untracked_excerpts(
+    worktree_path: Path,
+    untracked_rel_paths: Sequence[str],
+    *,
+    max_files: int = 5,
+    max_chars_per_file: int = 2000,
+) -> str:
+    sections: list[str] = []
+    for rel in untracked_rel_paths[:max_files]:
+        target = worktree_path / rel
+        if not target.is_file():
+            continue
+        try:
+            raw = target.read_bytes()[: max_chars_per_file * 4]
+        except OSError:
+            continue
+        if b"\x00" in raw:
+            sections.append(f"### Untracked Binary File: {rel} ({len(raw)} bytes)")
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        if len(text) > max_chars_per_file:
+            text = text[:max_chars_per_file] + "\n[...truncated...]"
+        sections.append(f"### Untracked New File: {rel}\n{text}")
+    return "\n\n".join(sections)
+
+
 def collect_worktree_git_evidence(
     worktree_path: Path,
     *,
+    base_sha: str | None = None,
     max_diff_chars: int = 12_000,
 ) -> WorktreeGitEvidence:
-    """Deterministically collect git status + diff stat + truncated diff from worktree."""
+    """Deterministically collect git status + committed/working/staged diff + untracked excerpts."""
     status_short = _git_output(worktree_path, ["status", "--short"], preserve_leading=True)
-    diff_stat = _git_output(worktree_path, ["diff", "--stat"])
-    diff_full = _git_output(worktree_path, ["diff"])
+    diff_stat_parts: list[str] = []
+    diff_parts: list[str] = []
+    changed_files: list[str] = []
+    seen_files: set[str] = set()
 
-    # Also capture staged changes if any
+    def _add_file(path_str: str) -> None:
+        cleaned = path_str.strip()
+        if cleaned and cleaned not in seen_files:
+            seen_files.add(cleaned)
+            changed_files.append(cleaned)
+
+    # 1. Capture committed changes made on the praxis/<task_id> branch since base_sha
+    if base_sha:
+        committed_stat = _git_output(worktree_path, ["diff", "--stat", f"{base_sha}...HEAD"])
+        if committed_stat:
+            diff_stat_parts.append(f"[Committed since {base_sha[:8]}]\n{committed_stat}")
+        committed_diff = _git_output(worktree_path, ["diff", f"{base_sha}...HEAD"])
+        if committed_diff:
+            diff_parts.append(f"# Committed Diff ({base_sha[:8]}...HEAD)\n{committed_diff}")
+        committed_names = _git_output(worktree_path, ["diff", "--name-only", f"{base_sha}...HEAD"])
+        for name in committed_names.splitlines():
+            _add_file(name)
+
+    # 2. Capture unstaged & staged working-tree diffs
+    wt_stat = _git_output(worktree_path, ["diff", "--stat"])
+    if wt_stat:
+        diff_stat_parts.append(wt_stat)
+    wt_diff = _git_output(worktree_path, ["diff"])
+    if wt_diff:
+        diff_parts.append(wt_diff)
     staged_diff = _git_output(worktree_path, ["diff", "--cached"])
     if staged_diff:
-        diff_full = f"{diff_full}\n{staged_diff}".strip()
+        diff_parts.append(staged_diff)
 
-    changed_files: list[str] = []
+    # 3. Parse status --short for modified/staged/untracked files
+    untracked_files: list[str] = []
     for line in status_short.splitlines():
         if not line.strip():
             continue
+        code = line[:2]
         entry = line[3:].strip() if len(line) > 3 else line.strip()
         if entry:
-            changed_files.append(entry)
+            _add_file(entry)
+            if code == "??":
+                untracked_files.append(entry)
+
+    if untracked_files:
+        excerpts = _read_untracked_excerpts(worktree_path, untracked_files)
+        if excerpts:
+            diff_parts.append(excerpts)
+
+    diff_stat = "\n\n".join(diff_stat_parts).strip()
+    diff_full = "\n\n".join(diff_parts).strip()
 
     if len(diff_full) > max_diff_chars:
         diff_excerpt = diff_full[:max_diff_chars] + f"\n[...truncated at {max_diff_chars} chars...]"
@@ -206,6 +271,8 @@ async def run_external_detached(
     poll_interval_sec: float = 0.2,
     input_cost_per_1m_usd: float = 0.0,
     output_cost_per_1m_usd: float = 0.0,
+    initial_cost_usd: float = 0.0,
+    append_transcript: bool = False,
     on_soft_pause: Callable[[ApprovalTicket], object] | None = None,
 ) -> DetachedProcessResult:
     """Run headless external CLI with streaming log, ActiveTimer, ceilings, and loop check."""
@@ -223,58 +290,75 @@ async def run_external_detached(
     max_total_cost: list[float] = [0.0]
     step_cost_sum: list[float] = [0.0]
     token_est_cost: list[float] = [0.0]
-    observed_cost: list[float] = [0.0]
+    observed_cost: list[float] = [round(max(0.0, initial_cost_usd), 6)]
     stop_reason: list[tuple[Literal["aborted_loop", "paused"], str, str | None]] = []
+
+    def _handle_output_line(text_line: str, fh: Any) -> None:
+        fh.write(text_line)
+        fh.flush()
+        stripped = text_line.rstrip("\r\n")
+        # Keep bounded tail excerpt per line so multi-MB lines don't blow memory
+        last_lines.append(stripped[:4000])
+        if stripped.startswith("{"):
+            try:
+                parsed: object = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                d = cast(dict[str, Any], parsed)
+                for k in ("total_cost_usd", "cost_usd"):
+                    v: object = d.get(k)
+                    if isinstance(v, (int, float)) and v >= 0:
+                        max_total_cost[0] = max(max_total_cost[0], float(v))
+                if d.get("type") == "step_finish":
+                    part_o: object = d.get("part")
+                    if isinstance(part_o, dict):
+                        p = cast(dict[str, Any], part_o)
+                        sc: object = p.get("cost")
+                        if isinstance(sc, (int, float)) and sc >= 0:
+                            step_cost_sum[0] += float(sc)
+                if d.get("type") == "result" and (
+                    input_cost_per_1m_usd > 0.0 or output_cost_per_1m_usd > 0.0
+                ):
+                    tok_o: object = d.get("tokens")
+                    if isinstance(tok_o, dict):
+                        tmap = cast(dict[str, Any], tok_o)
+                        in_t: object = tmap.get("input", 0)
+                        out_t: object = tmap.get("output", 0)
+                        if isinstance(in_t, (int, float)) and isinstance(
+                            out_t, (int, float)
+                        ):
+                            est = (
+                                (float(in_t) / 1_000_000.0) * input_cost_per_1m_usd
+                                + (float(out_t) / 1_000_000.0) * output_cost_per_1m_usd
+                            )
+                            token_est_cost[0] = max(token_est_cost[0], est)
+                run_cost = max(max_total_cost[0], step_cost_sum[0], token_est_cost[0])
+                observed_cost[0] = round(max(0.0, initial_cost_usd) + run_cost, 6)
 
     async def _pump_output() -> None:
         assert proc.stdout is not None
-        with transcript_path.open("w", encoding="utf-8", newline="\n") as fh:
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                text_line = raw_line.decode("utf-8", errors="replace")
-                fh.write(text_line)
+        open_mode = "a" if append_transcript else "w"
+        buf = bytearray()
+        with transcript_path.open(open_mode, encoding="utf-8", newline="\n") as fh:
+            if append_transcript:
+                fh.write("\n--- [Praxis Resume] ---\n")
                 fh.flush()
-                stripped = text_line.rstrip("\r\n")
-                last_lines.append(stripped)
-                if stripped.startswith("{"):
-                    try:
-                        parsed: object = json.loads(stripped)
-                    except ValueError:
-                        parsed = None
-                    if isinstance(parsed, dict):
-                        d = cast(dict[str, Any], parsed)
-                        for k in ("total_cost_usd", "cost_usd"):
-                            v: object = d.get(k)
-                            if isinstance(v, (int, float)) and v >= 0:
-                                max_total_cost[0] = max(max_total_cost[0], float(v))
-                        if d.get("type") == "step_finish":
-                            part_o: object = d.get("part")
-                            if isinstance(part_o, dict):
-                                p = cast(dict[str, Any], part_o)
-                                sc: object = p.get("cost")
-                                if isinstance(sc, (int, float)) and sc >= 0:
-                                    step_cost_sum[0] += float(sc)
-                        if d.get("type") == "result" and (
-                            input_cost_per_1m_usd > 0.0 or output_cost_per_1m_usd > 0.0
-                        ):
-                            tok_o: object = d.get("tokens")
-                            if isinstance(tok_o, dict):
-                                tmap = cast(dict[str, Any], tok_o)
-                                in_t: object = tmap.get("input", 0)
-                                out_t: object = tmap.get("output", 0)
-                                if isinstance(in_t, (int, float)) and isinstance(
-                                    out_t, (int, float)
-                                ):
-                                    est = (
-                                        (float(in_t) / 1_000_000.0) * input_cost_per_1m_usd
-                                        + (float(out_t) / 1_000_000.0) * output_cost_per_1m_usd
-                                    )
-                                    token_est_cost[0] = max(token_est_cost[0], est)
-                        observed_cost[0] = round(
-                            max(max_total_cost[0], step_cost_sum[0], token_est_cost[0]), 6
-                        )
+            while True:
+                chunk = await proc.stdout.read(65_536)
+                if not chunk:
+                    if buf:
+                        _handle_output_line(buf.decode("utf-8", errors="replace"), fh)
+                        buf.clear()
+                    break
+                buf.extend(chunk)
+                while True:
+                    nl_idx = buf.find(b"\n")
+                    if nl_idx == -1:
+                        break
+                    raw_line = bytes(buf[: nl_idx + 1])
+                    del buf[: nl_idx + 1]
+                    _handle_output_line(raw_line.decode("utf-8", errors="replace"), fh)
 
     async def _monitor() -> None:
         last_sample_elapsed = timer.elapsed()
@@ -326,7 +410,7 @@ async def run_external_detached(
                         f"Approve to extend by +{ext_payload.add_soft_sec}s and resume."
                     ),
                     reason=f"Extend soft pause budget for detached task {task_id}",
-                    tainted=False,
+                    tainted=True,
                     now=now_fn(),
                     task_id=task_id,
                 )
@@ -344,7 +428,9 @@ async def run_external_detached(
 
             if elapsed - last_sample_elapsed >= zero_progress_interval_sec:
                 last_sample_elapsed = elapsed
-                git_hash = _hash_text(_git_output(cwd, ["status", "--porcelain"]))
+                head_sha = _git_output(cwd, ["rev-parse", "HEAD"])
+                git_status = _git_output(cwd, ["status", "--porcelain"])
+                git_hash = _hash_text(f"{head_sha}\n{git_status}")
                 out_hash = _hash_text("\n".join(last_lines))
                 fingerprint = (git_hash, out_hash)
                 if fingerprint == prev_fingerprint:

@@ -1,4 +1,4 @@
-"""Tests for four-tier physical sandboxes (M4 spec cases #15 - #18)."""
+"""Tests for three-tier physical sandboxes (M4 spec cases #15 - #18)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from praxis.errors import (
     HostScriptError,
     PathTraversalError,
     SandboxError,
-    SandboxUnavailableError,
     WorkerConfigError,
 )
 from praxis.gatekeeper.approvals import ApprovalQueue
@@ -30,10 +29,8 @@ from praxis.storage.wiki_reader import WikiReader
 from praxis.workers.sandbox import (
     HostGatedSandbox,
     ToolReadonlySandbox,
-    build_container_argv,
     build_sanitized_env,
     clean_worktrees,
-    ensure_docker_available,
     execute_host_cmd_payload,
     prepare_worktree_native,
 )
@@ -135,37 +132,10 @@ def test_tier1_worktree_native_isolation_clean_status_and_env_strip(tmp_path: Pa
     )
     assert clean_env == {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-allowed"}
 
-    # Clean worktree can be safely removed
+    # Clean worktree can be safely removed (along with its praxis/<task_id> branch)
     removed = clean_worktrees(wt_root)
     assert removed == [task_id]
     assert not lease.worktree_path.exists()
-
-
-def test_tier2_container_isolated_never_degrades_when_docker_unavailable(tmp_path: Path) -> None:
-    def _missing_docker(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        raise FileNotFoundError("docker not found")
-
-    with pytest.raises(SandboxUnavailableError, match="Refusing to degrade"):
-        ensure_docker_available(runner=_missing_docker)
-
-    def _stopped_docker(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=["docker", "info"], returncode=1, stdout="", stderr="Cannot connect to daemon"
-        )
-
-    with pytest.raises(SandboxUnavailableError, match="Refusing to degrade"):
-        ensure_docker_available(runner=_stopped_docker)
-
-    argv = build_container_argv(
-        worktree_path=tmp_path,
-        image="python:3.12-slim",
-        command_argv=["python", "-c", "print(1)"],
-    )
-    assert "--network=none" in argv
-    assert "--cap-drop=ALL" in argv
-    assert "--security-opt=no-new-privileges" in argv
-    assert "--read-only" in argv
-    assert "--tmpfs" in argv
 
 
 def test_tier3_host_gated_whitelist_regex_approval_and_no_shell(tmp_path: Path) -> None:

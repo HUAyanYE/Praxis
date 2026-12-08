@@ -13,8 +13,8 @@ from praxis.errors import ConfigError
 
 DEFAULT_DENY_PATTERNS: list[str] = [
     r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----",
-    r"\b(sk|tp|ttp)-[A-Za-z0-9]{20,}\b",
-    r"\b\d{17}[\dXx]\b",
+    r"(?<![A-Za-z0-9_-])(sk|tp|ttp)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+    r"(?<![0-9])\d{17}[\dXx](?![0-9A-Za-z])",
 ]
 
 
@@ -122,14 +122,19 @@ class DistillerConfig(BaseModel):
 
 DEFAULT_ENV_PASSTHROUGH: list[str] = [
     "PATH",
+    "PATHEXT",
     "SYSTEMROOT",
+    "SYSTEMDRIVE",
     "COMSPEC",
     "TEMP",
     "TMP",
     "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
     "HOME",
     "LANG",
     "PYTHONUTF8",
+    "WSLENV",
 ]
 
 
@@ -178,12 +183,6 @@ class ExternalBackendConfig(BaseModel):
         if ".." in parts or ".git" in parts:
             raise ValueError(f"Disallowed segment in skill_mount_dir: {value!r}")
         return "/".join(parts)
-
-
-class ContainerConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    default_image: str = "python:3.12-slim"
 
 
 def _default_worker_backends() -> dict[str, ExternalBackendConfig]:
@@ -237,7 +236,6 @@ class WorkersConfig(BaseModel):
     soft_pause_sec: SoftPauseConfig = Field(default_factory=SoftPauseConfig)
     env_passthrough: EnvPassthroughConfig = Field(default_factory=EnvPassthroughConfig)
     backends: dict[str, ExternalBackendConfig] = Field(default_factory=_default_worker_backends)
-    container: ContainerConfig = Field(default_factory=ContainerConfig)
 
 
 class PraxisConfig(BaseModel):
@@ -362,8 +360,8 @@ half_life_days = 30.0
 [guard]
 deny_patterns = [
   '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----',
-  '\\b(sk|tp|ttp)-[A-Za-z0-9]{{20,}}\\b',
-  '\\b\\d{{17}}[\\dXx]\\b',
+  '(?<![A-Za-z0-9_-])(sk|tp|ttp)-[A-Za-z0-9_-]{{20,}}(?![A-Za-z0-9_-])',
+  '(?<![0-9])\\d{{17}}[\\dXx](?![0-9A-Za-z])',
 ]
 
 [gatekeeper]
@@ -389,14 +387,19 @@ L = 1800
 [workers.env_passthrough]
 allow = [
   "PATH",
+  "PATHEXT",
   "SYSTEMROOT",
+  "SYSTEMDRIVE",
   "COMSPEC",
   "TEMP",
   "TMP",
   "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
   "HOME",
   "LANG",
   "PYTHONUTF8",
+  "WSLENV",
 ]
 
 [workers.backends.mimocode]
@@ -433,7 +436,4 @@ capabilities = [
 software-engineer = ["--agent", "build"]
 code-auditor = ["--agent", "plan"]
 red-team = ["--agent", "plan"]
-
-[workers.container]
-default_image = "python:3.12-slim"
 '''

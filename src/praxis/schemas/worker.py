@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from praxis.schemas.log import ULID_RE, TrustLevel
 
@@ -14,7 +14,6 @@ SandboxProfile = Literal[
     "tool_readonly",
     "web_readonly",
     "worktree_native",
-    "container_isolated",
     "host_gated",
 ]
 SizeTier = Literal["S", "M", "L"]
@@ -56,6 +55,21 @@ class WorkerInvocation(BaseModel):
         if not ULID_RE.match(value):
             raise ValueError(f"Invalid worker task_id ULID: {value!r}")
         return value
+
+    @model_validator(mode="after")
+    def _val_backend_sandbox_compatibility(self) -> WorkerInvocation:
+        if self.backend == "inhouse_subagent":
+            if self.sandbox_profile not in ("tool_readonly", "web_readonly"):
+                raise ValueError(
+                    f"inhouse_subagent only supports 'tool_readonly' or 'web_readonly' "
+                    f"(got {self.sandbox_profile!r})."
+                )
+        elif self.sandbox_profile != "worktree_native":
+            raise ValueError(
+                f"External backend {self.backend!r} only supports 'worktree_native' "
+                f"(got {self.sandbox_profile!r})."
+            )
+        return self
 
 
 class WorkerReturn(BaseModel):

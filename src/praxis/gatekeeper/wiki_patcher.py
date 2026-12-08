@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,7 +14,6 @@ import yaml
 
 from praxis.errors import (
     AmbiguousPatchTargetError,
-    PathTraversalError,
     WikiConcurrentEditError,
     WikiPatchError,
 )
@@ -28,12 +26,12 @@ from praxis.schemas.approval import (
     WikiReplaceBlockOp,
 )
 from praxis.storage.atomic import atomic_write_text
+from praxis.storage.path_guard import DEFAULT_BLOCKED_SEGMENTS, safe_resolve_under
 
-BLOCKED_SEGMENTS = frozenset({".git", ".obsidian"})
-PROTECTED_DELETE_FILES = frozenset({"AGENTS.md"})
-PROTECTED_DELETE_PREFIXES = ("00-Me/",)
+BLOCKED_SEGMENTS = DEFAULT_BLOCKED_SEGMENTS
+PROTECTED_DELETE_FILES = frozenset({"agents.md"})
+PROTECTED_DELETE_PREFIXES = ("00-me/",)
 REQUIRED_FRONTMATTER_KEYS = ("type", "updated", "summary")
-_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 @dataclass
@@ -43,25 +41,23 @@ class _WorkingFileState:
     base_sha256: str | None
     original_text: str
     current_text: str | None
+    newline: str = "\n"
+    has_bom: bool = False
 
 
-def _safe_wiki_path(wiki_dir: Path, rel_path: str) -> tuple[str, Path]:
-    root = wiki_dir.resolve()
-    normalized = rel_path.replace("\\", "/").strip()
-    if not normalized or normalized.startswith("/") or _DRIVE_PREFIX_RE.match(normalized):
-        raise PathTraversalError(rel_path, "absolute or empty path is forbidden")
-    raw_parts = [p for p in normalized.split("/") if p]
-    if ".." in raw_parts:
-        raise PathTraversalError(rel_path, "path traversal '..' is forbidden")
-    candidate = (root / normalized).resolve()
-    if not candidate.is_relative_to(root):
-        raise PathTraversalError(rel_path, "escapes PersonalWiki root")
-    rel = candidate.relative_to(root)
-    if any(part in BLOCKED_SEGMENTS for part in rel.parts):
-        raise PathTraversalError(rel_path, "access to internal metadata directory is forbidden")
-    if candidate.suffix.lower() != ".md":
-        raise PathTraversalError(rel_path, "only .md files may be patched")
-    return rel.as_posix(), candidate
+def _is_protected_delete(norm_rel: str) -> bool:
+    lowered = norm_rel.lower()
+    return lowered in PROTECTED_DELETE_FILES or lowered.startswith(PROTECTED_DELETE_PREFIXES)
+
+
+def safe_wiki_path(wiki_dir: Path, rel_path: str) -> tuple[str, Path]:
+    candidate, norm_rel = safe_resolve_under(
+        wiki_dir,
+        rel_path,
+        blocked_segments=BLOCKED_SEGMENTS,
+        allowed_suffixes={".md"},
+    )
+    return norm_rel, candidate
 
 
 def _sha256_file(path: Path) -> str:
@@ -140,7 +136,17 @@ def compile_ops(wiki_dir: Path, ops: Sequence[WikiEditOp]) -> list[CompiledWikiP
         raise WikiPatchError("Cannot compile empty WikiEditOp list.")
 
     working: dict[str, _WorkingFileState] = {}
+    seen_lower: dict[str, str] = {}
     order: list[str] = []
+
+    def _register_case(norm_rel: str) -> None:
+        key = norm_rel.lower()
+        existing = seen_lower.get(key)
+        if existing is not None and existing != norm_rel:
+            raise WikiPatchError(
+                f"Case-colliding targets in same patch batch: {existing!r} vs {norm_rel!r}."
+            )
+        seen_lower[key] = norm_rel
 
     def _load_existing(norm_rel: str, target: Path) -> _WorkingFileState:
         if norm_rel in working:
@@ -150,52 +156,72 @@ def compile_ops(wiki_dir: Path, ops: Sequence[WikiEditOp]) -> list[CompiledWikiP
             return st
         if not target.is_file():
             raise WikiPatchError(f"Target wiki file does not exist: {norm_rel!r}")
-        orig_text = target.read_text(encoding="utf-8")
+        raw_bytes = target.read_bytes()
+        base_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise WikiPatchError(
+                f"Target wiki file {norm_rel!r} is not valid UTF-8: {exc}"
+            ) from exc
+        has_bom = raw_text.startswith("\ufeff")
+        if has_bom:
+            raw_text = raw_text[1:]
+        newline = "\r\n" if "\r\n" in raw_text else "\n"
+        orig_lf = raw_text.replace("\r\n", "\n")
         st = _WorkingFileState(
             rel_path=norm_rel,
             op="modify",
-            base_sha256=_sha256_file(target),
-            original_text=orig_text,
-            current_text=orig_text,
+            base_sha256=base_sha,
+            original_text=orig_lf,
+            current_text=orig_lf,
+            newline=newline,
+            has_bom=has_bom,
         )
         working[norm_rel] = st
         order.append(norm_rel)
         return st
 
     for op in ops:
-        norm_rel, target = _safe_wiki_path(wiki_dir, op.rel_path)
+        norm_rel, target = safe_wiki_path(wiki_dir, op.rel_path)
+        _register_case(norm_rel)
 
         if isinstance(op, WikiCreateFileOp):
             _validate_create_location(norm_rel)
             if norm_rel in working or target.exists():
                 raise WikiPatchError(f"Cannot create_file: {norm_rel!r} already exists.")
-            _validate_frontmatter(norm_rel, op.content)
-            content = op.content if op.content.endswith("\n") else op.content + "\n"
+            clean_content = op.content.lstrip("\ufeff").replace("\r\n", "\n")
+            _validate_frontmatter(norm_rel, clean_content)
+            content = clean_content if clean_content.endswith("\n") else clean_content + "\n"
             working[norm_rel] = _WorkingFileState(
                 rel_path=norm_rel,
                 op="create",
                 base_sha256=None,
                 original_text="",
                 current_text=content,
+                newline="\n",
+                has_bom=False,
             )
             order.append(norm_rel)
 
         elif isinstance(op, WikiReplaceBlockOp):
             st = _load_existing(norm_rel, target)
             assert st.current_text is not None
-            hits = st.current_text.count(op.target_exact)
+            target_lf = op.target_exact.replace("\r\n", "\n")
+            replacement_lf = op.replacement.replace("\r\n", "\n")
+            hits = st.current_text.count(target_lf)
             if hits != 1:
                 raise AmbiguousPatchTargetError(
                     f"replace_block on {norm_rel!r}: target_exact matched {hits} times "
                     "(must match exactly 1 time)."
                 )
-            st.current_text = st.current_text.replace(op.target_exact, op.replacement, 1)
+            st.current_text = st.current_text.replace(target_lf, replacement_lf, 1)
 
         elif isinstance(op, WikiAppendSectionOp):
             st = _load_existing(norm_rel, target)
             assert st.current_text is not None
             base = st.current_text.rstrip("\n")
-            addition = op.content.lstrip("\n")
+            addition = op.content.replace("\r\n", "\n").lstrip("\n")
             if not base:
                 merged = addition
             else:
@@ -213,7 +239,7 @@ def compile_ops(wiki_dir: Path, ops: Sequence[WikiEditOp]) -> list[CompiledWikiP
 
         else:
             # WikiDeleteFileOp (exhaustively narrowed by WikiEditOp union)
-            if norm_rel in PROTECTED_DELETE_FILES or norm_rel.startswith(PROTECTED_DELETE_PREFIXES):
+            if _is_protected_delete(norm_rel):
                 raise WikiPatchError(
                     f"Deleting protected PersonalWiki file {norm_rel!r} is strictly forbidden."
                 )
@@ -228,37 +254,117 @@ def compile_ops(wiki_dir: Path, ops: Sequence[WikiEditOp]) -> list[CompiledWikiP
     compiled: list[CompiledWikiPatch] = []
     for norm_rel in order:
         st = working[norm_rel]
+        if st.op == "modify" and st.current_text == st.original_text:
+            raise WikiPatchError(f"Patch on {norm_rel!r} produced no changes (empty diff).")
         diff_text = _make_unified_diff(norm_rel, st.op, st.original_text, st.current_text)
+        final_content: str | None = None
+        if st.current_text is not None:
+            rendered = (
+                st.current_text.replace("\n", st.newline)
+                if st.newline != "\n"
+                else st.current_text
+            )
+            final_content = ("\ufeff" + rendered) if st.has_bom else rendered
         compiled.append(
             CompiledWikiPatch(
                 rel_path=norm_rel,
                 op=st.op,
                 base_sha256=st.base_sha256,
-                new_content=st.current_text,
+                new_content=final_content,
                 unified_diff=diff_text,
             )
         )
     return compiled
 
 
-def _git_commit_paths(wiki_dir: Path, rel_paths: list[str], commit_message: str) -> str:
-    root = str(wiki_dir.resolve())
-    add_res = subprocess.run(
-        ["git", "-C", root, "add", "--", *rel_paths],
+def _git_has_head(root: str) -> bool:
+    res = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--verify", "HEAD"],
         check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
+    )
+    return res.returncode == 0
+
+
+def _git_is_tracked(root: str, rel_path: str) -> bool:
+    res = subprocess.run(
+        ["git", "-C", root, "ls-files", "--error-unmatch", "--", rel_path],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return res.returncode == 0
+
+
+def _git_unstage_paths(root: str, rel_paths: list[str]) -> None:
+    if not rel_paths:
+        return
+    if _git_has_head(root):
+        subprocess.run(
+            ["git", "-C", root, "reset", "HEAD", "--", *rel_paths],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    else:
+        subprocess.run(
+            ["git", "-C", root, "rm", "--cached", "-f", "--", *rel_paths],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+
+def _git_commit_paths(
+    wiki_dir: Path,
+    changed_entries: list[tuple[str, Literal["create", "modify", "delete"]]],
+    commit_message: str,
+) -> str:
+    root = str(wiki_dir.resolve())
+    git_paths: list[str] = []
+    for rel_path, op in changed_entries:
+        if op == "delete":
+            if _git_is_tracked(root, rel_path):
+                git_paths.append(rel_path)
+        else:
+            git_paths.append(rel_path)
+
+    if not git_paths:
+        return f"applied ({len(changed_entries)} untracked file(s), no git commit needed)"
+
+    add_res = subprocess.run(
+        ["git", "-C", root, "add", "--", *git_paths],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if add_res.returncode != 0:
         raise WikiPatchError(f"git add failed: {add_res.stderr.strip() or add_res.stdout.strip()}")
 
+    has_head = _git_has_head(root)
+    commit_cmd = (
+        ["git", "-C", root, "commit", "-m", commit_message, "--", *git_paths]
+        if has_head
+        else ["git", "-C", root, "commit", "-m", commit_message]
+    )
     commit_res = subprocess.run(
-        ["git", "-C", root, "commit", "-m", commit_message, "--", *rel_paths],
+        commit_cmd,
         check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
     )
     if commit_res.returncode != 0:
         raise WikiPatchError(
@@ -271,17 +377,23 @@ def _git_commit_paths(wiki_dir: Path, rel_paths: list[str], commit_message: str)
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
     )
-    return rev_res.stdout.strip() if rev_res.returncode == 0 else "committed"
+    sha = rev_res.stdout.strip() if rev_res.returncode == 0 else "committed"
+    return f"git:{sha} ({len(changed_entries)} files)"
 
 
 def apply_patch_payload(wiki_dir: Path, payload: WikiPatchActionPayload) -> str:
     """Verify optimistic locks for ALL patches, atomically apply, and create targeted Git commit."""
     resolved_targets: list[tuple[CompiledWikiPatch, str, Path]] = []
 
-    # Pass 1: Full optimistic lock verification before writing a single byte
+    # Pass 1: Full optimistic lock & protected-path verification before writing a single byte
     for patch in payload.patches:
-        norm_rel, target = _safe_wiki_path(wiki_dir, patch.rel_path)
+        norm_rel, target = safe_wiki_path(wiki_dir, patch.rel_path)
+        if patch.op == "delete" and _is_protected_delete(norm_rel):
+            raise WikiPatchError(
+                f"Deleting protected PersonalWiki file {norm_rel!r} is strictly forbidden."
+            )
         if patch.op == "create":
             if target.exists():
                 raise WikiConcurrentEditError(
@@ -304,19 +416,44 @@ def apply_patch_payload(wiki_dir: Path, payload: WikiPatchActionPayload) -> str:
                 raise WikiPatchError(f"Modify patch for {norm_rel!r} is missing new_content.")
         resolved_targets.append((patch, norm_rel, target))
 
-    # Pass 2: Atomic file writes / deletes
-    changed_rel_paths: list[str] = []
-    for patch, norm_rel, target in resolved_targets:
-        if patch.op in ("create", "modify"):
-            assert patch.new_content is not None
-            atomic_write_text(target, patch.new_content)
-        else:
-            target.unlink()
-        changed_rel_paths.append(norm_rel)
+    # Snapshot original bytes for transactional rollback on Pass 2 or Pass 3 failure
+    backups: list[tuple[Path, bytes | None]] = [
+        (target, target.read_bytes() if target.exists() else None)
+        for _, _, target in resolved_targets
+    ]
+    changed_entries: list[tuple[str, Literal["create", "modify", "delete"]]] = []
+    has_git = (wiki_dir.resolve() / ".git").exists()
+    entered_git = False
 
-    # Pass 3: Targeted Git commit (ONLY patched paths; never `git add .`)
-    if (wiki_dir.resolve() / ".git").exists():
-        sha = _git_commit_paths(wiki_dir, changed_rel_paths, payload.commit_message)
-        return f"git:{sha} ({len(changed_rel_paths)} files)"
+    try:
+        # Pass 2: Atomic file writes / deletes (newline="" preserves exact CRLF/LF)
+        for patch, norm_rel, target in resolved_targets:
+            if patch.op in ("create", "modify"):
+                assert patch.new_content is not None
+                atomic_write_text(target, patch.new_content, newline="")
+            else:
+                target.unlink()
+            changed_entries.append((norm_rel, patch.op))
 
-    return f"applied ({len(changed_rel_paths)} files, no git repo)"
+        # Pass 3: Targeted Git commit (ONLY patched paths; never `git add .`)
+        if has_git:
+            entered_git = True
+            return _git_commit_paths(wiki_dir, changed_entries, payload.commit_message)
+
+        return f"applied ({len(changed_entries)} files, no git repo)"
+    except BaseException:
+        for target, orig_bytes in reversed(backups):
+            try:
+                if orig_bytes is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(orig_bytes)
+            except OSError:
+                pass
+        if has_git and entered_git:
+            _git_unstage_paths(
+                str(wiki_dir.resolve()),
+                [rel for rel, _ in changed_entries],
+            )
+        raise

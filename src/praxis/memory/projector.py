@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, ConfigDict, Field
 
 from praxis.config import PraxisConfig
+from praxis.errors import ConfigError
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.reducer import (
     TYPO_REJECTION_REASONS,
@@ -118,8 +119,18 @@ def compute_state_diff(old: ActiveStateL1, new: ActiveStateL1) -> list[StateDiff
 
     _diff_slot(
         "active_threads",
-        {t.id: f"[{t.status}] {t.title}: {t.state}" for t in old.active_threads},
-        {t.id: f"[{t.status}] {t.title}: {t.state}" for t in new.active_threads},
+        {
+            t.id: (
+                f"[{t.status}|locked={t.owner_locked}] {t.title}: {t.state} | next={t.next_action}"
+            )
+            for t in old.active_threads
+        },
+        {
+            t.id: (
+                f"[{t.status}|locked={t.owner_locked}] {t.title}: {t.state} | next={t.next_action}"
+            )
+            for t in new.active_threads
+        },
     )
     _diff_slot(
         "pending_loops",
@@ -265,10 +276,11 @@ class Projector:
             all_warnings.extend(reduce_res.warnings)
 
             if not dry_run:
-                self.state_store.save_state(state)
+                # Write side-effect outputs BEFORE advancing cursor in active-state.yaml
                 self.state_store.append_distill_candidates(reduce_res.distill_candidates)
                 for audit_ev in reduce_res.audit_events:
                     self.log_store.append(audit_ev, force=True)
+                self.state_store.save_state(state)
 
         return ProjectRunSummary(
             batches_processed=batches,
@@ -288,11 +300,24 @@ class Projector:
         days: int = 14,
         apply: bool = False,
     ) -> RebuildSummary:
-        old_state = self.state_store.load_state(now=now)
+        if days < 1:
+            raise ValueError("rebuild_l1 `days` must be >= 1.")
+        try:
+            old_state = self.state_store.load_state(now=now)
+        except ConfigError:
+            # Allow `rebuild-l1 --apply` to recover cleanly from a corrupted active-state.yaml
+            old_state = ActiveStateL1(updated_at=now)
         today = now.date()
-        # Preserve unexpired cross-window pending_loops
-        preserved_loops = [lp for lp in old_state.pending_loops if lp.check_after >= today]
-        seed_state = ActiveStateL1(updated_at=now, pending_loops=preserved_loops)
+        # Preserve ALL unclosed pending_loops (including overdue ones) and unexpired constraints
+        preserved_loops = list(old_state.pending_loops)
+        preserved_constraints = [
+            c for c in old_state.transient_constraints if c.expires_at >= today
+        ]
+        seed_state = ActiveStateL1(
+            updated_at=now,
+            pending_loops=preserved_loops,
+            transient_constraints=preserved_constraints,
+        )
 
         since = now - timedelta(days=days)
         events = self.log_store.read_range(since=since, until=now, skip_system_audit=True)
@@ -315,9 +340,12 @@ class Projector:
             reduce_res, _ = await self._project_single_batch(current, chunk, now=now)
             current = reduce_res.new_state
 
-        latest = self.log_store.latest_id()
-        if latest is not None:
-            current = current.model_copy(update={"last_log_cursor": latest, "updated_at": now})
+        replayed_max_id = max((e.id for e in events), default=None)
+        cursor_candidate = replayed_max_id or old_state.last_log_cursor
+        if cursor_candidate is not None:
+            current = current.model_copy(
+                update={"last_log_cursor": cursor_candidate, "updated_at": now}
+            )
 
         diffs = compute_state_diff(old_state, current)
         if apply:

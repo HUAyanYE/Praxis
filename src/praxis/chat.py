@@ -16,7 +16,7 @@ from rich.status import Status
 from rich.table import Table
 
 from praxis.config import PraxisConfig
-from praxis.errors import PathTraversalError, PraxisError
+from praxis.errors import PathTraversalError, PraxisError, SensitiveDataBlockedError
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext
 from praxis.llm.client import LLMClientProtocol
@@ -24,12 +24,14 @@ from praxis.memory.context_packer import pack_main_epoch_prefix
 from praxis.memory.distiller import Distiller, DistillResult
 from praxis.memory.projector import Projector
 from praxis.schemas.approval import ApprovalTicket
-from praxis.schemas.log import EpochDigestPayload, LogEvent
+from praxis.schemas.log import EpochDigestPayload, LogEvent, TrustLevel
 from praxis.schemas.worker import WorkerBudget, WorkerInvocation
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
+from praxis.storage.path_guard import is_sensitive_host_path
 from praxis.storage.state_store import StateStore
 from praxis.storage.wiki_reader import WikiReader
+from praxis.workers.bottlenecks import analyze_bottlenecks
 from praxis.workers.runner import WorkerRunner
 from praxis.workers.sandbox import HostGatedSandbox
 from praxis.workers.skills import list_available_roles, list_available_skills
@@ -206,6 +208,7 @@ class ChatEngine:
         self.host_sandbox = host_sandbox
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
         self.messages: list[dict[str, Any]] = []
+        self._epoch_new_turn_start_idx: int = 1
         self.user_turns_in_epoch: int = 0
         self.tool_calls_executed: list[str] = []
         self.taint = TaintContext()
@@ -220,13 +223,60 @@ class ChatEngine:
             return list(READ_ONLY_TOOLS)
         return [*READ_ONLY_TOOLS, *WORKER_DELEGATION_TOOLS]
 
+    def list_orphaned_drafts(self) -> list[Path]:
+        """List crash-orphaned `.active_*.md` transcripts excluding the current epoch's draft."""
+        if not self.log_store.transcripts_dir.exists():
+            return []
+        found = sorted(self.log_store.transcripts_dir.glob(".active_*.md"))
+        if self._active_draft_path is not None:
+            cur = self._active_draft_path.resolve()
+            found = [p for p in found if p.resolve() != cur]
+        return found
+
+    async def recover_orphaned_drafts(self) -> list[str]:
+        """Recover crash-orphaned `.active_*.md` drafts into PersonalLog transcripts + digests."""
+        recovered: list[str] = []
+        for draft in self.list_orphaned_drafts():
+            body = draft.read_text(encoding="utf-8", errors="replace").strip()
+            if not body:
+                draft.unlink(missing_ok=True)
+                continue
+            now = self.now()
+            ulid_str = new_ulid(now)
+            date_str = now.astimezone(self.config.timezone.zoneinfo()).strftime("%Y-%m-%d")
+            final_name = f"{date_str}_{ulid_str}_recovered.md"
+            digest_res = await self.llm_client.complete_json(
+                system_prompt=EPOCH_DIGEST_SYSTEM_PROMPT,
+                user_prompt=body,
+                response_model=_EpochDigestDraft,
+                temperature=0.0,
+            )
+            transcript_ref = self.log_store.write_transcript(final_name, body)
+            ev = LogEvent(
+                id=ulid_str,
+                ts=now,
+                kind="epoch_digest",
+                trust="derived",
+                payload=EpochDigestPayload(
+                    summary=f"[Recovered Crash Draft] {digest_res.parsed.summary}",
+                    decisions=digest_res.parsed.decisions,
+                    transcript_ref=transcript_ref,
+                ),
+            )
+            self.log_store.append(ev, force=True)
+            self.index_db.upsert(ev)
+            draft.unlink(missing_ok=True)
+            recovered.append(ev.id)
+        if recovered:
+            await self.projector.project_incremental(now=self.now(), dry_run=False)
+        return recovered
+
     def start_new_epoch(self, *, overlap_messages: list[dict[str, Any]]) -> None:
         now = self.now()
         state = self.state_store.load_state(now=now)
-        tail_logs = self.log_store.read_after(
+        tail_logs = self.log_store.read_tail_after(
             state.last_log_cursor,
             limit=5,
-            max_chars=16_000,
             skip_system_audit=True,
         )
         prefix = pack_main_epoch_prefix(
@@ -236,8 +286,11 @@ class ChatEngine:
             warn_char_budget=self.config.l1.warn_char_budget,
         )
         self.messages = [{"role": "system", "content": prefix}, *overlap_messages]
+        self._epoch_new_turn_start_idx = len(self.messages)
         self.user_turns_in_epoch = 0
         self.taint = TaintContext()
+        for ev in tail_logs:
+            self.taint.observe_trust(ev.trust, f"tail_log:{ev.id}")
         self._active_draft_path = None
 
     def _append_draft_turn(self, user_text: str, assistant_text: str) -> None:
@@ -250,7 +303,9 @@ class ChatEngine:
             header = f"# Praxis Transcript ({now.isoformat(timespec='seconds')})\n\n"
             with self._active_draft_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(header)
-        chunk = f"## USER\n{user_text}\n\n## ASSISTANT\n{assistant_text}\n\n"
+        safe_user = self.log_store.redact_text(user_text)
+        safe_asst = self.log_store.redact_text(assistant_text)
+        chunk = f"## USER\n{safe_user}\n\n## ASSISTANT\n{safe_asst}\n\n"
         with self._active_draft_path.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(chunk)
             fh.flush()
@@ -261,9 +316,12 @@ class ChatEngine:
     async def _execute_tool(self, name: str, arguments_json: str) -> str:
         self.tool_calls_executed.append(name)
         try:
-            args: dict[str, Any] = json.loads(arguments_json) if arguments_json.strip() else {}
+            raw_parsed: object = json.loads(arguments_json) if arguments_json.strip() else {}
         except ValueError as exc:
             return f"[Tool Error] Invalid JSON arguments: {exc}"
+        if not isinstance(raw_parsed, dict):
+            return "[Tool Error] Tool arguments must be a JSON object."
+        args = cast(dict[str, Any], raw_parsed)
 
         if name == "read_wiki":
             rel_path = str(args.get("rel_path") or "")
@@ -274,17 +332,22 @@ class ChatEngine:
 
         if name == "search_log":
             query = str(args.get("query") or "")
-            days = int(args.get("days", 30) or 30)
-            limit = int(args.get("limit", 8) or 8)
+            try:
+                days = int(args.get("days", 30) or 30)
+                limit = int(args.get("limit", 8) or 8)
+            except (TypeError, ValueError) as exc:
+                return f"[Tool Error] Invalid days/limit parameter: {exc}"
             hits = self.index_db.search(
                 query,
                 log_store=self.log_store,
                 now=self.now(),
-                days=days,
-                limit=limit,
+                days=max(1, days),
+                limit=max(1, min(50, limit)),
             )
             if not hits:
                 return "No matching PersonalLog entries found."
+            for h in hits:
+                self.taint.observe_trust(h.event.trust, f"search_log:{h.event.id}")
             lines = [
                 f"- [{h.event.id} | {h.event.ts.isoformat(timespec='seconds')} | "
                 f"{h.event.trust} | score={h.score:.3f}] {h.event.model_dump_json()}"
@@ -295,9 +358,19 @@ class ChatEngine:
         if name == "web_research":
             if self.worker_runner is None:
                 return "[Tool Error] WorkerRunner is not attached; web_research unavailable."
+            if self.taint.tainted:
+                return (
+                    "[Tool Error] Current epoch is already tainted by external/untrusted content; "
+                    "autonomous web_research is blocked to prevent data exfiltration. "
+                    "Ask the user to run `/web <query>` explicitly if further search is needed."
+                )
             query = str(args.get("query") or "").strip()
             if not query:
                 return "[Tool Error] query must not be empty."
+            try:
+                self.log_store.check_text_guard(query)
+            except SensitiveDataBlockedError as exc:
+                return f"[Tool Error] Blocked sensitive data in web_research query: {exc}"
             now = self.now()
             inv = WorkerInvocation(
                 task_id=new_ulid(now),
@@ -313,7 +386,10 @@ class ChatEngine:
                     hard_ceiling_sec=self.config.workers.hard_ceiling_sec,
                 ),
             )
-            ret = await self.worker_runner.run(inv, run_projector=False)
+            try:
+                ret = await self.worker_runner.run(inv, run_projector=False)
+            except PraxisError as exc:
+                return f"[Tool Error] {exc}"
             self.taint.mark_tainted(f"web_research:{ret.task_id}")
             return (
                 f"[Web Research | trust=external_untrusted | task={ret.task_id} | "
@@ -334,7 +410,15 @@ class ChatEngine:
                 else []
             )
             repo_raw = str(args.get("repo") or "").strip()
-            repo_path = Path(repo_raw) if repo_raw else None
+            repo_path: Path | None = None
+            if repo_raw:
+                cand_repo = Path(repo_raw).expanduser().resolve()
+                if is_sensitive_host_path(cand_repo) or not (cand_repo / ".git").exists():
+                    return (
+                        f"[Tool Error] Disallowed repo path {repo_raw!r}: must be a real Git "
+                        "repository outside sensitive home/system directories."
+                    )
+                repo_path = cand_repo
             now = self.now()
             inv = WorkerInvocation(
                 task_id=new_ulid(now),
@@ -422,7 +506,8 @@ class ChatEngine:
 
     def _render_transcript_md(self, now: datetime) -> str:
         lines = [f"# Praxis Transcript ({now.isoformat(timespec='seconds')})", ""]
-        for msg in self.messages[1:]:
+        start_idx = max(1, self._epoch_new_turn_start_idx)
+        for msg in self.messages[start_idx:]:
             role = str(msg.get("role", "unknown")).upper()
             content = str(msg.get("content") or "").strip()
             if not content:
@@ -444,7 +529,7 @@ class ChatEngine:
         return clean_turns[-(OVERLAP_TAIL_TURNS * 2) :]
 
     async def flush_epoch(self, *, rotate: bool) -> FlushResult:
-        """Settle current Epoch -> transcript + epoch_digest in Log + project into L1."""
+        """Settle current Epoch safely: digest -> transcript+WAL -> cleanup draft -> project L1."""
         if self.user_turns_in_epoch == 0:
             return FlushResult(settled=False)
 
@@ -452,23 +537,24 @@ class ChatEngine:
         ulid_str = new_ulid(now)
         date_str = now.astimezone(self.config.timezone.zoneinfo()).strftime("%Y-%m-%d")
         transcript_md = self._render_transcript_md(now)
-        final_name = f"{date_str}_{ulid_str}.md"
-        transcript_ref = self.log_store.write_transcript(final_name, transcript_md)
-        if self._active_draft_path is not None:
-            self._active_draft_path.unlink(missing_ok=True)
-            self._active_draft_path = None
 
+        # 1. Generate digest BEFORE touching draft or WAL (crash/LLM error keeps draft intact)
         digest_res = await self.llm_client.complete_json(
             system_prompt=EPOCH_DIGEST_SYSTEM_PROMPT,
             user_prompt=transcript_md,
             response_model=_EpochDigestDraft,
             temperature=0.0,
         )
+
+        # 2. Commit formal transcript + WAL event (preserve taint trust level!)
+        final_name = f"{date_str}_{ulid_str}.md"
+        transcript_ref = self.log_store.write_transcript(final_name, transcript_md)
+        digest_trust: TrustLevel = "external_untrusted" if self.taint.tainted else "derived"
         digest_event = LogEvent(
             id=ulid_str,
             ts=now,
             kind="epoch_digest",
-            trust="derived",
+            trust=digest_trust,
             payload=EpochDigestPayload(
                 summary=digest_res.parsed.summary,
                 decisions=digest_res.parsed.decisions,
@@ -478,12 +564,19 @@ class ChatEngine:
         self.log_store.append(digest_event, force=True)
         self.index_db.upsert(digest_event)
 
+        # 3. Mark epoch committed & remove crash draft BEFORE projection (prevents duplicate WAL)
+        was_tainted = self.taint.tainted
+        if self._active_draft_path is not None:
+            self._active_draft_path.unlink(missing_ok=True)
+            self._active_draft_path = None
+        overlap = [] if (not rotate or was_tainted) else self._extract_overlap_tail()
+        self.user_turns_in_epoch = 0
+        self._epoch_new_turn_start_idx = len(self.messages)
+
+        # 4. Run incremental projection (idempotent if retried later)
         proj_summary = await self.projector.project_incremental(now=now, dry_run=False)
-        overlap = self._extract_overlap_tail() if rotate else []
         if rotate:
             self.start_new_epoch(overlap_messages=overlap)
-        else:
-            self.user_turns_in_epoch = 0
 
         return FlushResult(
             settled=True,
@@ -550,6 +643,14 @@ async def _run_streaming_turn(
             sys.stdout.flush()
         elif reply:
             console.print(f"[bold blue]Praxis >[/bold blue] {reply}\n")
+    except KeyboardInterrupt:
+        _stop_status()
+        if started_text:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        del engine.messages[prev_len:]
+        engine.user_turns_in_epoch = prev_turns
+        console.print("[yellow]已中断当前回复（本轮已回滚）。[/yellow]")
     except Exception as exc:
         _stop_status()
         if started_text:
@@ -730,15 +831,28 @@ async def handle_chat_worker_command(
     user_input: str,
 ) -> bool:
     """Handle M4 Worker, Role/Skill, Web Research, Host Script, and calibration slash commands."""
-    exact_cmds = ("/rebuild-l1", "/roles", "/skills")
-    prefixes = ("/web ", "/red-team ", "/run ", "/attach ", "/resume ", "/host ", "/rebuild-l1 ")
-    if not (user_input in exact_cmds or any(user_input.startswith(p) for p in prefixes)):
+    cmd, _, arg_rest = user_input.partition(" ")
+    arg_rest = arg_rest.strip()
+    worker_cmds = frozenset(
+        {
+            "/rebuild-l1",
+            "/roles",
+            "/skills",
+            "/web",
+            "/red-team",
+            "/run",
+            "/attach",
+            "/resume",
+            "/host",
+        }
+    )
+    if cmd not in worker_cmds:
         return False
 
     now = engine.now()
 
-    if user_input == "/rebuild-l1" or user_input.startswith("/rebuild-l1 "):
-        tokens = user_input.split()[1:]
+    if cmd == "/rebuild-l1":
+        tokens = arg_rest.split()
         days = 14
         apply_flag = False
         for tok in tokens:
@@ -747,18 +861,20 @@ async def handle_chat_worker_command(
             else:
                 try:
                     days = int(tok)
+                    if days < 1:
+                        raise ValueError("days must be >= 1")
                 except ValueError:
-                    console.print("[yellow]用法: /rebuild-l1 [days] [apply][/yellow]")
+                    console.print("[yellow]用法: /rebuild-l1 [days>=1] [apply][/yellow]")
                     return True
         status = Status(f"[dim]正在重放近 {days} 天 PersonalLog 校准 L1...[/dim]", console=console)
         status.start()
         try:
             res = await engine.projector.rebuild_l1(now=now, days=days, apply=apply_flag)
         except Exception as exc:
-            status.stop()
             console.print(f"[red]校准失败: {exc}[/red]")
             return True
-        status.stop()
+        finally:
+            status.stop()
         console.print(
             f"Replayed {res.events_replayed} events ({days}d) | "
             f"diffs={len(res.diffs)} | applied={res.applied}"
@@ -769,11 +885,11 @@ async def handle_chat_worker_command(
             console.print("[dim]预览模式未写盘；确认无误请执行 `/rebuild-l1 apply`。[/dim]")
         return True
 
-    if user_input.startswith("/host "):
+    if cmd == "/host":
         if engine.host_sandbox is None:
             console.print("[yellow]当前会话未挂载 host_gated 沙箱。[/yellow]")
             return True
-        tokens = user_input[len("/host ") :].strip().split()
+        tokens = arg_rest.split()
         if not tokens:
             console.print("[yellow]用法: /host <script_name> [key=value ...][/yellow]")
             return True
@@ -801,7 +917,7 @@ async def handle_chat_worker_command(
                 )
             else:
                 console.print(f"[green]执行完成:[/green] {out}")
-        except (PraxisError, ValueError) as exc:
+        except (PraxisError, ValueError, OSError) as exc:
             console.print(f"[red]宿主机脚本调用失败: {exc}[/red]")
         return True
 
@@ -810,11 +926,19 @@ async def handle_chat_worker_command(
         console.print("[yellow]当前会话未挂载 WorkerRunner。[/yellow]")
         return True
 
+    active_status: list[Status | None] = [None]
+
     async def _interactive_jit_prompt(ticket: ApprovalTicket) -> bool:
+        if active_status[0] is not None:
+            active_status[0].stop()
         print_ticket_detail(console, ticket)
         try:
             ans = console.input("[bold yellow]批准本次 JIT 临时提权? [y/N]: [/bold yellow]").strip()
         except (EOFError, KeyboardInterrupt):
+            if engine.approval_queue is not None:
+                engine.approval_queue.reject(
+                    ticket.approval_id, reason="Interrupted in chat", now=engine.now()
+                )
             return False
         if ans.lower() not in ("y", "yes"):
             if engine.approval_queue is not None:
@@ -825,10 +949,12 @@ async def handle_chat_worker_command(
         if engine.approval_queue is None:
             return False
         engine.approval_queue.approve(ticket.approval_id, now=engine.now())
+        if active_status[0] is not None:
+            active_status[0].start()
         return True
 
     try:
-        if user_input == "/roles":
+        if cmd == "/roles":
             roles = list_available_roles(runner.roles_dir)
             table = Table(title="Unified Worker Roles")
             table.add_column("Role", style="bold cyan")
@@ -839,7 +965,7 @@ async def handle_chat_worker_command(
             console.print(table)
             return True
 
-        if user_input == "/skills":
+        if cmd == "/skills":
             skills = list_available_skills(runner.skills_dir)
             table = Table(title="Unified Worker Skills")
             table.add_column("Skill", style="bold cyan")
@@ -850,9 +976,8 @@ async def handle_chat_worker_command(
             console.print(table)
             return True
 
-        if user_input.startswith("/web "):
-            query = user_input[len("/web ") :].strip()
-            if not query:
+        if cmd == "/web":
+            if not arg_rest:
                 console.print("[yellow]用法: /web <检索问题>[/yellow]")
                 return True
             inv = WorkerInvocation(
@@ -861,7 +986,7 @@ async def handle_chat_worker_command(
                 role_profile="roles/web-researcher.md",
                 backend="inhouse_subagent",
                 sandbox_profile="web_readonly",
-                spec=query,
+                spec=arg_rest,
                 budget=WorkerBudget(
                     est_tier="S",
                     soft_pause_sec=engine.config.workers.soft_pause_sec.S,
@@ -870,9 +995,13 @@ async def handle_chat_worker_command(
                 ),
             )
             status = Status("[dim]隔离公网调研子 Worker 检索中...[/dim]", console=console)
+            active_status[0] = status
             status.start()
-            ret = await runner.run(inv, run_projector=False)
-            status.stop()
+            try:
+                ret = await runner.run(inv, run_projector=False)
+            finally:
+                status.stop()
+                active_status[0] = None
             engine.taint.mark_tainted(f"web_research:{ret.task_id}")
             console.print(
                 f"[bold cyan]Web Research ({ret.task_id}, {ret.active_sec:.1f}s, "
@@ -880,14 +1009,16 @@ async def handle_chat_worker_command(
             )
             return True
 
-        if user_input.startswith("/red-team "):
-            target = user_input[len("/red-team ") :].strip()
-            maybe_file = Path(target)
+        if cmd == "/red-team":
+            if not arg_rest:
+                console.print("[yellow]用法: /red-team <文件路径或待审方案>[/yellow]")
+                return True
+            maybe_file = Path(arg_rest)
             spec_text = (
                 f"Red-team audit of `{maybe_file.name}`:\n\n"
                 f"{maybe_file.read_text(encoding='utf-8', errors='replace')[:14_000]}"
                 if maybe_file.is_file()
-                else target
+                else arg_rest
             )
             inv = WorkerInvocation(
                 task_id=new_ulid(now),
@@ -904,23 +1035,29 @@ async def handle_chat_worker_command(
                 ),
             )
             status = Status("[dim]独立红军评审子 Worker 运行中...[/dim]", console=console)
+            active_status[0] = status
             status.start()
-            ret = await runner.run(inv, on_jit_escalate=_interactive_jit_prompt)
-            status.stop()
+            try:
+                ret = await runner.run(inv, on_jit_escalate=_interactive_jit_prompt)
+            finally:
+                status.stop()
+                active_status[0] = None
+            if ret.trust == "external_untrusted":
+                engine.taint.mark_tainted(f"red_team:{ret.task_id}")
             console.print(
                 f"[bold magenta]Red-Team Audit ({ret.task_id}, "
                 f"{ret.active_sec:.1f}s):[/bold magenta]\n{ret.summary}"
             )
             return True
 
-        if user_input.startswith("/run "):
+        if cmd == "/run":
             run_usage = (
                 "[yellow]用法: /run <backend> <repo_path> "
                 "[--role R] [--skill S] <spec>[/yellow]"
             )
             try:
                 backend, repo_str, role_opt, extra_skills, spec = parse_external_worker_chat_args(
-                    user_input[len("/run ") :]
+                    arg_rest
                 )
             except ValueError:
                 console.print(run_usage)
@@ -945,6 +1082,8 @@ async def handle_chat_worker_command(
                 ),
             )
             ret = await runner.run(inv)
+            if ret.trust == "external_untrusted":
+                engine.taint.mark_tainted(f"run:{ret.task_id}")
             console.print(
                 f"[bold]Task:[/bold] {ret.task_id} | [bold]Status:[/bold] {ret.status} | "
                 f"[bold]Active:[/bold] {ret.active_sec:.1f}s"
@@ -957,10 +1096,10 @@ async def handle_chat_worker_command(
             console.print(ret.summary)
             return True
 
-        if user_input.startswith("/attach "):
+        if cmd == "/attach":
             try:
                 backend, repo_str, role_opt, extra_skills, spec_raw = (
-                    parse_external_worker_chat_args(user_input[len("/attach ") :])
+                    parse_external_worker_chat_args(arg_rest)
                 )
             except ValueError:
                 console.print(
@@ -995,24 +1134,34 @@ async def handle_chat_worker_command(
                     return ""
 
             ret = await runner.run(inv, owner_note_provider=_prompt_note)
+            if ret.trust == "external_untrusted":
+                engine.taint.mark_tainted(f"attach:{ret.task_id}")
             console.print(
                 f"[green]Exit Hook 归流完成[/green] task={ret.task_id} status={ret.status} "
                 f"active={ret.active_sec:.1f}s\n{ret.summary}"
             )
             return True
 
-        if user_input.startswith("/resume "):
-            task_id = user_input[len("/resume ") :].strip()
-            if not task_id:
+        if cmd == "/resume":
+            if not arg_rest:
                 console.print("[yellow]用法: /resume <task_id>[/yellow]")
                 return True
-            ret = await runner.resume(task_id, on_jit_escalate=_interactive_jit_prompt)
-            console.print(
-                f"[green]已续跑完成[/green] task={ret.task_id} status={ret.status} "
-                f"active={ret.active_sec:.1f}s\n{ret.summary}"
-            )
+            ret = await runner.resume(arg_rest, on_jit_escalate=_interactive_jit_prompt)
+            if ret.trust == "external_untrusted":
+                engine.taint.mark_tainted(f"resume:{ret.task_id}")
+            if ret.status == "paused" and ret.approval_id:
+                console.print(
+                    f"[yellow]续跑再次触发暂停[/yellow] task={ret.task_id} "
+                    f"approval_id={ret.approval_id} (请先 `/approve {ret.approval_id}`)\n"
+                    f"{ret.summary}"
+                )
+            else:
+                console.print(
+                    f"[green]已续跑完成[/green] task={ret.task_id} status={ret.status} "
+                    f"active={ret.active_sec:.1f}s\n{ret.summary}"
+                )
             return True
-    except (PraxisError, ValueError) as exc:
+    except (PraxisError, ValueError, OSError) as exc:
         console.print(f"[red]Worker 操作失败: {exc}[/red]")
         return True
 
@@ -1024,20 +1173,17 @@ async def handle_chat_distill_command(
     console: Console,
     user_input: str,
 ) -> bool:
-    if not (
-        user_input == "/distill"
-        or user_input.startswith("/distill ")
-        or user_input.startswith("/revise ")
-    ):
+    cmd, _, arg_rest = user_input.partition(" ")
+    arg_rest = arg_rest.strip()
+    if cmd not in ("/distill", "/revise"):
         return False
 
     if engine.distiller is None:
         console.print("[yellow]当前会话未挂载蒸馏引擎。[/yellow]")
         return True
 
-    if user_input.startswith("/revise "):
-        rest = user_input[len("/revise ") :].strip()
-        parts = rest.split(maxsplit=1)
+    if cmd == "/revise":
+        parts = arg_rest.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
             console.print("[yellow]用法: /revise <approval_id> <修改批注>[/yellow]")
             return True
@@ -1052,21 +1198,20 @@ async def handle_chat_distill_command(
                 now=now,
             )
         except Exception as exc:
-            status.stop()
             console.print(f"[red]修订失败 ({type(exc).__name__}): {exc}[/red]")
             return True
-        status.stop()
+        finally:
+            status.stop()
         console.print(f"[green]已按批注修订[/green]（旧票据 {target_id} 已作废并留档）")
         print_distill_result(console, res, now=now)
         for new_ticket in res.tickets_created:
             print_ticket_detail(console, new_ticket)
         return True
 
-    arg = user_input[len("/distill") :].strip()
     days: int | None = None
-    if arg:
+    if arg_rest:
         try:
-            days = int(arg)
+            days = int(arg_rest)
             if days < 1:
                 raise ValueError("days must be >= 1")
         except ValueError:
@@ -1085,22 +1230,50 @@ async def handle_chat_distill_command(
     try:
         res = await engine.distiller.run_distill(now=now, days=days)
     except Exception as exc:
-        status.stop()
         console.print(f"[red]蒸馏失败 ({type(exc).__name__}): {exc}[/red]")
         return True
-    status.stop()
+    finally:
+        status.stop()
     print_distill_result(console, res, now=now)
+    if engine.worker_runner is not None:
+        lookback = days if days is not None else engine.config.distiller.lookback_days
+        report = analyze_bottlenecks(
+            telemetry_store=engine.worker_runner.telemetry_store,
+            log_store=engine.log_store,
+            now=now,
+            days=lookback,
+            small_soft_pause_sec=engine.config.workers.soft_pause_sec.S,
+        )
+        if report.total_runs > 0:
+            console.print(
+                f"\n[bold cyan]Worker Bottlenecks ({lookback}d, runs={report.total_runs})"
+                "[/bold cyan]"
+            )
+            for e in report.top_by_active_sec[:3]:
+                console.print(
+                    f"  - [slow] {e.task_id} [{e.backend}/{e.est_tier}] "
+                    f"{e.active_sec:.1f}s \\${e.cost_usd:.4f} ({e.outcome})"
+                )
+            for e in report.top_by_cost_usd[:3]:
+                if e.cost_usd > 0:
+                    console.print(
+                        f"  - [cost] {e.task_id} [{e.backend}/{e.est_tier}] "
+                        f"\\${e.cost_usd:.4f} ({e.active_sec:.1f}s)"
+                    )
     return True
 
 
 def handle_unknown_slash_command(console: Console, user_input: str) -> bool:
-    """Intercept unknown `/...` commands locally so LLM never roleplays system commands."""
+    """Intercept single-segment `/cmd` typos locally without blocking Unix file paths."""
     if not user_input.startswith("/"):
         return False
-    if user_input == "/help":
+    cmd = user_input.split(maxsplit=1)[0]
+    if "/" in cmd[1:]:
+        # Multi-segment path like `/etc/hosts 怎么配置` is normal user text, not a slash command
+        return False
+    if cmd == "/help":
         console.print(f"[cyan]可用内置命令:[/cyan] {KNOWN_SLASH_COMMANDS_HINT}")
         return True
-    cmd = user_input.split(maxsplit=1)[0]
     console.print(
         f"[yellow]未知内置命令 {cmd!r}（已本地拦截，未发送给 LLM）。[/yellow]\n"
         f"[dim]可用命令: {KNOWN_SLASH_COMMANDS_HINT}[/dim]"
@@ -1113,12 +1286,9 @@ def handle_chat_approval_command(
     console: Console,
     user_input: str,
 ) -> bool:
-    if not (
-        user_input == "/approvals"
-        or user_input.startswith("/approvals ")
-        or user_input.startswith("/approve ")
-        or user_input.startswith("/reject ")
-    ):
+    cmd, _, arg_rest = user_input.partition(" ")
+    arg_rest = arg_rest.strip()
+    if cmd not in ("/approvals", "/approve", "/reject"):
         return False
 
     queue = engine.approval_queue
@@ -1128,35 +1298,31 @@ def handle_chat_approval_command(
 
     now = engine.now()
     try:
-        if user_input == "/approvals":
-            pending = queue.list_pending(now=now)
-            print_approvals_table(console, pending, now=now)
-            return True
-
-        if user_input.startswith("/approvals "):
-            target_id = user_input[len("/approvals ") :].strip()
-            ticket = queue.get(target_id)
+        if cmd == "/approvals":
+            if not arg_rest:
+                pending = queue.list_pending(now=now)
+                print_approvals_table(console, pending, now=now)
+                return True
+            ticket = queue.get(arg_rest)
             print_ticket_detail(console, ticket)
             return True
 
-        if user_input.startswith("/approve "):
-            target_id = user_input[len("/approve ") :].strip()
-            if not target_id:
+        if cmd == "/approve":
+            if not arg_rest:
                 console.print("[yellow]用法: /approve <approval_id>[/yellow]")
                 return True
-            ticket, detail = queue.approve(target_id, now=now)
+            ticket, detail = queue.approve(arg_rest, now=now)
             console.print(
                 f"[green]已批准并执行[/green] {ticket.approval_id} "
                 f"({ticket.action_type}): {detail}"
             )
             return True
 
-        if user_input.startswith("/reject "):
-            rest = user_input[len("/reject ") :].strip()
-            if not rest:
+        if cmd == "/reject":
+            if not arg_rest:
                 console.print("[yellow]用法: /reject <approval_id> [reason][/yellow]")
                 return True
-            parts = rest.split(maxsplit=1)
+            parts = arg_rest.split(maxsplit=1)
             target_id = parts[0]
             reason = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
             ticket = queue.reject(target_id, reason=reason, now=now)
@@ -1178,6 +1344,21 @@ def handle_chat_approval_command(
 async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
     """Terminal REPL driver for `praxis` (no subcommand)."""
     print_startup_banner(engine, console)
+
+    orphans = engine.list_orphaned_drafts()
+    if orphans:
+        console.print(
+            f"[yellow]检测到 {len(orphans)} 份异常中断未结算草稿，正在自动恢复归档...[/yellow]"
+        )
+        try:
+            recovered_ids = await engine.recover_orphaned_drafts()
+            if recovered_ids:
+                console.print(
+                    f"[green]已恢复 {len(recovered_ids)} 份中断对话草稿[/green] "
+                    f"({', '.join(recovered_ids)})"
+                )
+        except Exception as exc:
+            console.print(f"[yellow]中断草稿自动恢复失败（原草稿已保留）: {exc}[/yellow]")
 
     while True:
         try:
@@ -1220,7 +1401,7 @@ async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
                     )
                 else:
                     console.print("[dim]当前帧无对话内容，无需结算。[/dim]")
-            except PraxisError as exc:
+            except (PraxisError, OSError, ValueError) as exc:
                 console.print(f"[red]切帧结算失败: {exc}[/red]")
             continue
 
@@ -1234,7 +1415,7 @@ async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
                             f"[green]结算完成[/green] digest={res.digest_event_id} "
                             f"projected={res.projected_events}"
                         )
-                except PraxisError as exc:
+                except (PraxisError, OSError, ValueError, KeyboardInterrupt) as exc:
                     console.print(f"[red]退出结算失败（原始对话未覆盖旧 L1）: {exc}[/red]")
             break
 

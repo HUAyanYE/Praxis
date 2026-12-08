@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -73,17 +74,37 @@ class LLMClientProtocol(Protocol):
 
 
 def _extract_json_candidate(raw_text: str) -> str:
+    """Extract first valid JSON object/array even with trailing prose or nested code blocks."""
     stripped = raw_text.strip()
-    if stripped.startswith("{") or stripped.startswith("["):
-        return stripped
+    decoder = json.JSONDecoder()
+
+    def _try_decode_at(text: str, pos: int) -> str | None:
+        try:
+            _, end_idx = decoder.raw_decode(text, pos)
+            return text[pos:end_idx]
+        except ValueError:
+            return None
+
+    # 1. Direct decode from start if it begins with { or [
+    if stripped.startswith(("{", "[")):
+        found = _try_decode_at(stripped, 0)
+        if found is not None:
+            return found
+
+    # 2. Scan for first valid JSON object/array anywhere (handles ```json fences + nested fences)
+    for idx, ch in enumerate(stripped):
+        if ch in ("{", "["):
+            found = _try_decode_at(stripped, idx)
+            if found is not None:
+                return found
+
     match = FENCED_JSON_RE.search(stripped)
     if match:
         return match.group(1).strip()
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start != -1 and end > start:
-        return stripped[start : end + 1]
     return stripped
+
+
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
 
 class LLMClient:
@@ -105,22 +126,37 @@ class LLMClient:
 
     async def _post_completion(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
         t0 = time.perf_counter()
-        try:
-            async with httpx.AsyncClient(timeout=self.config.timeout_sec) as client:
-                resp = await client.post(self._endpoint(), headers=self._headers(), json=body)
-                resp.raise_for_status()
-                payload: dict[str, Any] = resp.json()
-        except httpx.HTTPStatusError as exc:
-            detail = exc.response.text.strip()[:500]
-            raise LLMProjectionError(
-                f"LLM HTTP {exc.response.status_code} ({self._endpoint()}): {detail or exc}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise LLMProjectionError(f"LLM HTTP request failed: {exc}") from exc
-        except (ValueError, ImportError, OSError) as exc:
-            raise LLMProjectionError(f"LLM client error: {exc}") from exc
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        return payload, latency_ms
+        last_err: Exception | None = None
+        max_attempts = self.config.max_retries + 1
+        for attempt in range(max_attempts):
+            try:
+                async with httpx.AsyncClient(timeout=self.config.timeout_sec) as client:
+                    resp = await client.post(self._endpoint(), headers=self._headers(), json=body)
+                    resp.raise_for_status()
+                    payload: dict[str, Any] = resp.json()
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                return payload, latency_ms
+            except httpx.HTTPStatusError as exc:
+                detail = exc.response.text.strip()[:500]
+                last_err = LLMProjectionError(
+                    f"LLM HTTP {exc.response.status_code} ({self._endpoint()}): {detail or exc}"
+                )
+                if (
+                    exc.response.status_code in _RETRYABLE_STATUS_CODES
+                    and attempt + 1 < max_attempts
+                ):
+                    await asyncio.sleep(min(0.4 * (2**attempt), 3.0))
+                    continue
+                raise last_err from exc
+            except httpx.HTTPError as exc:
+                last_err = LLMProjectionError(f"LLM HTTP request failed: {exc}")
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(min(0.4 * (2**attempt), 3.0))
+                    continue
+                raise last_err from exc
+            except (ValueError, ImportError, OSError) as exc:
+                raise LLMProjectionError(f"LLM client error: {exc}") from exc
+        raise last_err or LLMProjectionError("LLM request failed.")
 
     @staticmethod
     def _parse_usage(payload: dict[str, Any], latency_ms: int) -> LLMUsage:
@@ -165,6 +201,9 @@ class LLMClient:
         ]
 
         last_err: Exception | None = None
+        acc_prompt = 0
+        acc_completion = 0
+        acc_latency = 0
         for attempt in range(self.config.max_retries + 1):
             body: dict[str, Any] = {
                 "model": self.config.model,
@@ -175,6 +214,9 @@ class LLMClient:
             }
             payload, latency_ms = await self._post_completion(body)
             usage = self._parse_usage(payload, latency_ms)
+            acc_prompt += usage.prompt_tokens
+            acc_completion += usage.completion_tokens
+            acc_latency += usage.latency_ms
             choices = cast(list[dict[str, Any]], payload.get("choices") or [])
             if not choices:
                 last_err = LLMProjectionError("LLM returned empty choices list.")
@@ -184,7 +226,12 @@ class LLMClient:
             candidate = _extract_json_candidate(raw_content)
             try:
                 parsed = response_model.model_validate_json(candidate)
-                return LLMResult(parsed=parsed, raw_text=raw_content, usage=usage)
+                total_usage = LLMUsage(
+                    prompt_tokens=acc_prompt,
+                    completion_tokens=acc_completion,
+                    latency_ms=acc_latency,
+                )
+                return LLMResult(parsed=parsed, raw_text=raw_content, usage=total_usage)
             except ValidationError as exc:
                 last_err = exc
                 if attempt < self.config.max_retries:
@@ -217,6 +264,8 @@ class LLMClient:
         content_chunks: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
         usage = LLMUsage()
+        saw_done = False
+        saw_finish_reason = False
 
         try:
             async with (
@@ -236,17 +285,22 @@ class LLMClient:
                         continue
                     data_str = line[5:].strip()
                     if data_str == "[DONE]":
+                        saw_done = True
                         break
                     try:
                         chunk = cast(dict[str, Any], json.loads(data_str))
                     except ValueError:
                         continue
+                    if chunk.get("error"):
+                        raise LLMProjectionError(f"LLM SSE stream error: {chunk['error']}")
                     if chunk.get("usage"):
                         latency_ms = int((time.perf_counter() - t0) * 1000)
                         usage = self._parse_usage(chunk, latency_ms)
                     choices = cast(list[dict[str, Any]], chunk.get("choices") or [])
                     if not choices:
                         continue
+                    if choices[0].get("finish_reason"):
+                        saw_finish_reason = True
                     delta = cast(dict[str, Any], choices[0].get("delta") or {})
                     reasoning_piece = delta.get("reasoning_content")
                     if isinstance(reasoning_piece, str) and reasoning_piece and on_reasoning_delta:
@@ -273,6 +327,11 @@ class LLMClient:
             raise LLMProjectionError(f"LLM SSE stream failed: {exc}") from exc
         except (ValueError, ImportError, OSError) as exc:
             raise LLMProjectionError(f"LLM stream client error: {exc}") from exc
+
+        if not saw_done and not saw_finish_reason:
+            raise LLMProjectionError(
+                "LLM SSE stream terminated prematurely without [DONE] or finish_reason."
+            )
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
         if usage.latency_ms == 0:

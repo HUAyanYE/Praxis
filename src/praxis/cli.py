@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import subprocess
 from collections.abc import Awaitable, Callable
@@ -43,7 +44,7 @@ from praxis.errors import (
     PraxisError,
     SensitiveDataBlockedError,
 )
-from praxis.gatekeeper.approvals import ActionExecutor, ApprovalQueue
+from praxis.gatekeeper.approvals import ActionExecutor, ApprovalQueue, RejectHook
 from praxis.gatekeeper.leases import CapabilityLeaseStore
 from praxis.gatekeeper.policy import TaintContext
 from praxis.gatekeeper.wiki_patcher import apply_patch_payload
@@ -136,7 +137,7 @@ def _build_approval_queue(
         payload = ticket.action_payload
         if not isinstance(payload, HostCmdActionPayload):
             raise TypeError(f"Expected HostCmdActionPayload, got {type(payload).__name__}")
-        return execute_host_cmd_payload(payload)
+        return execute_host_cmd_payload(payload, host_scripts_path=host_scripts_path_for(home))
 
     def _exec_budget_extend(ticket: ApprovalTicket) -> str:
         payload = ticket.action_payload
@@ -164,16 +165,25 @@ def _build_approval_queue(
             duration_sec=payload.duration_sec,
             now=datetime.now(tz),
         )
+        checkpoint_store.mark_resumable(payload.task_id)
         return (
             f"lease={lease.lease_id} cap={lease.capability} "
             f"expires={lease.expires_at.isoformat(timespec='seconds')}"
         )
+
+    def _on_reject_paused_task(ticket: ApprovalTicket) -> None:
+        if ticket.task_id:
+            checkpoint_store.remove(ticket.task_id)
 
     executors: dict[ActionType, ActionExecutor] = {
         "wiki_apply_patch": _exec_wiki_patch,
         "host_cmd": _exec_host_cmd,
         "budget_extend": _exec_budget_extend,
         "jit_escalate": _exec_jit_escalate,
+    }
+    reject_hooks: dict[ActionType, RejectHook] = {
+        "budget_extend": _on_reject_paused_task,
+        "jit_escalate": _on_reject_paused_task,
     }
     return ApprovalQueue(
         approvals_path=approvals_path_for(home),
@@ -182,6 +192,7 @@ def _build_approval_queue(
         state_store=state_store,
         default_ttl_hours=cfg.gatekeeper.default_approval_ttl_hours,
         executors=executors,
+        reject_hooks=reject_hooks,
     )
 
 
@@ -534,6 +545,13 @@ def distill(
                         f"    - {e.task_id} [{e.backend}/{e.est_tier}] "
                         f"{e.active_sec:.1f}s \\${e.cost_usd:.2f} ({e.outcome}) {e.summary}"
                     )
+            if report.top_by_cost_usd:
+                console.print("  [bold]Top Most Expensive (cost_usd):[/bold]")
+                for e in report.top_by_cost_usd:
+                    console.print(
+                        f"    - {e.task_id} [{e.backend}/{e.est_tier}] "
+                        f"\\${e.cost_usd:.4f} {e.active_sec:.1f}s ({e.outcome}) {e.summary}"
+                    )
             if report.small_tier_overruns:
                 console.print("  [bold yellow]S-Tier Overruns:[/bold yellow]")
                 for e in report.small_tier_overruns:
@@ -703,13 +721,15 @@ def _make_cli_jit_callback(
 ) -> Callable[[ApprovalTicket], Awaitable[bool]]:
     async def _prompt(ticket: ApprovalTicket) -> bool:
         print_ticket_detail(console, ticket)
+        now = datetime.now(cfg.timezone.zoneinfo())
         try:
             ans = console.input(
                 "[bold yellow]Approve this JIT escalation? [y/N]: [/bold yellow]"
             ).strip()
         except (EOFError, KeyboardInterrupt):
+            with contextlib.suppress(Exception):
+                queue.reject(ticket.approval_id, reason="Aborted interactively", now=now)
             return False
-        now = datetime.now(cfg.timezone.zoneinfo())
         if ans.lower() not in ("y", "yes"):
             queue.reject(ticket.approval_id, reason="Denied interactively", now=now)
             return False
@@ -794,10 +814,19 @@ def resume(
                 on_jit_escalate=_make_cli_jit_callback(runner.approval_queue, cfg),
             )
         )
-        console.print(
-            f"[green]Resumed task finished:[/green] {ret.task_id} | status={ret.status} | "
-            f"active={ret.active_sec:.1f}s | cost=\\${ret.cost_usd:.4f}"
-        )
+        if ret.status == "paused" and ret.approval_id is not None:
+            console.print(
+                f"[yellow]Resumed task paused again:[/yellow] {ret.task_id} | "
+                f"approval={ret.approval_id} | active={ret.active_sec:.1f}s | "
+                f"cost=\\${ret.cost_usd:.4f}\n"
+                f"Approve with `praxis approve {ret.approval_id}`, "
+                f"then continue with `praxis resume {ret.task_id}`."
+            )
+        else:
+            console.print(
+                f"[green]Resumed task finished:[/green] {ret.task_id} | status={ret.status} | "
+                f"active={ret.active_sec:.1f}s | cost=\\${ret.cost_usd:.4f}"
+            )
         console.print(ret.summary)
     except Exception as exc:
         _handle_error(exc)
@@ -993,8 +1022,14 @@ def worktree_clean(
 ) -> None:
     """Safely remove clean (or forced) Praxis worker git worktrees."""
     try:
-        _, cfg, _, _, _, _ = _build_runtime()
-        removed = clean_worktrees(cfg.workers.worktrees_root, force=force)
+        home, cfg, _, _, _, _ = _build_runtime()
+        cp_store = CheckpointStore(paused_tasks_path_for(home))
+        protected = {cp.task_id for cp in cp_store.load_all()}
+        removed = clean_worktrees(
+            cfg.workers.worktrees_root,
+            force=force,
+            protected_task_ids=protected,
+        )
         if not removed:
             console.print("[dim]No removable Praxis worktrees found.[/dim]")
             return

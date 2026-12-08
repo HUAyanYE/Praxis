@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
@@ -9,7 +10,12 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from praxis.config import LLMProviderConfig
-from praxis.errors import HostScriptError, PathTraversalError, WorkerConfigError
+from praxis.errors import (
+    HostScriptError,
+    PathTraversalError,
+    SensitiveDataBlockedError,
+    WorkerConfigError,
+)
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.leases import CapabilityLeaseStore, RequestedCapability
 from praxis.gatekeeper.policy import TaintContext, evaluate_policy
@@ -119,6 +125,7 @@ async def run_inhouse_readonly_worker(
     host_sandbox: HostGatedSandbox | None = None,
     lease_store: CapabilityLeaseStore | None = None,
     warn_char_budget: int = 6000,
+    initial_cost_usd: float = 0.0,
     on_soft_pause: SoftPauseCallback | None = None,
     on_jit_escalate: JitEscalateCallback | None = None,
 ) -> tuple[WorkerReturn, bool]:
@@ -172,8 +179,10 @@ async def run_inhouse_readonly_worker(
     soft_limit = float(invocation.budget.soft_pause_sec)
     hard_limit_sec = float(invocation.budget.hard_ceiling_sec)
     hard_limit_usd = float(invocation.budget.hard_ceiling_usd)
-    total_cost_usd = 0.0
+    total_cost_usd = max(0.0, initial_cost_usd)
     paused_resumed = False
+    jit_requests_count = [0]
+    web_search_calls = [0]
 
     def _active_tools() -> list[dict[str, Any]]:
         now = now_fn()
@@ -190,12 +199,21 @@ async def run_inhouse_readonly_worker(
             tools.append(READ_SKILL_TOOL_SCHEMA)
         if lease_store is not None:
             tools.append(_REQUEST_CAPABILITY_TOOL)
-            if web_sandbox is not None and lease_store.has_active_lease(
-                task_id=invocation.task_id,
-                capability="network_readonly",
-                now=now,
+            if (
+                web_sandbox is not None
+                and web_search_calls[0] == 0
+                and lease_store.has_active_lease(
+                    task_id=invocation.task_id,
+                    capability="network_readonly",
+                    now=now,
+                )
             ):
-                tools.extend(web_sandbox.tool_schemas())
+                # Expose guarded web_search only (never raw fetch_url alongside 00-Me/ context)
+                tools.extend(
+                    t
+                    for t in web_sandbox.tool_schemas()
+                    if t.get("function", {}).get("name") == "web_search"
+                )
             if host_sandbox is not None and lease_store.has_active_lease(
                 task_id=invocation.task_id,
                 capability="host_script",
@@ -356,6 +374,8 @@ async def run_inhouse_readonly_worker(
                     lease_store=lease_store,
                     authorized_skills=progressive_skills,
                     on_jit_escalate=on_jit_escalate,
+                    jit_requests_count=jit_requests_count,
+                    web_search_calls=web_search_calls,
                 )
                 if paused_ticket is not None:
                     return (
@@ -416,6 +436,8 @@ async def _dispatch_inhouse_tool(
     lease_store: CapabilityLeaseStore | None,
     authorized_skills: Mapping[str, SkillSpec],
     on_jit_escalate: JitEscalateCallback | None,
+    jit_requests_count: list[int],
+    web_search_calls: list[int],
 ) -> tuple[str, ApprovalTicket | None]:
     now = now_fn()
 
@@ -441,10 +463,12 @@ async def _dispatch_inhouse_tool(
             return "[Tool Error] web_readonly sandbox not configured.", None
         return await web_sandbox.execute_tool(tool_name, arguments_json), None
 
-    # Disclosed JIT escalation request
+    # Disclosed JIT escalation request (capped per task to prevent approval spam)
     if tool_name == "request_capability":
         if lease_store is None:
             return "[Tool Error] JIT escalation is disabled for this worker.", None
+        if jit_requests_count[0] >= 2:
+            return "[Tool Error] Max JIT capability requests (2) reached for this task.", None
         try:
             raw_json: object = json.loads(arguments_json) if arguments_json.strip() else {}
             if not isinstance(raw_json, dict):
@@ -459,12 +483,16 @@ async def _dispatch_inhouse_tool(
         justification = str(args.get("justification") or "").strip()[:300]
         if not justification:
             return "[Tool Error] justification is required for JIT escalation.", None
-        duration_sec = max(30, min(3600, int(args.get("duration_sec", 300) or 300)))
+        try:
+            duration_sec = max(30, min(3600, int(args.get("duration_sec", 300) or 300)))
+        except (TypeError, ValueError):
+            return "[Tool Error] duration_sec must be an integer.", None
 
         decision = evaluate_policy("jit_escalate", cap, tainted=taint.tainted)
         if decision == "deny":
             return f"[Tool Error] Policy denied JIT capability {cap!r}.", None
 
+        jit_requests_count[0] += 1
         timer.pause()
         payload = JitEscalateActionPayload(
             task_id=invocation.task_id,
@@ -502,7 +530,7 @@ async def _dispatch_inhouse_tool(
             None,
         )
 
-    # Leased network_readonly tools
+    # Leased network_readonly tools (Lethal Trifecta guard: block fetch_url & chained exfil)
     if tool_name in ("web_search", "fetch_url"):
         if (
             web_sandbox is None
@@ -518,6 +546,32 @@ async def _dispatch_inhouse_tool(
                 "JIT lease. Call request_capability first.",
                 None,
             )
+        if tool_name == "fetch_url":
+            return (
+                "[Tool Error] Arbitrary fetch_url is disabled inside tool_readonly workers "
+                "holding private local context (Lethal Trifecta guard). Use an isolated "
+                "web_readonly worker for URL fetching.",
+                None,
+            )
+        if web_search_calls[0] >= 1:
+            return (
+                "[Tool Error] Further outbound web_search calls are blocked after receiving "
+                "untrusted external web content in a local-context worker (Lethal Trifecta guard).",
+                None,
+            )
+        try:
+            raw_ws: object = json.loads(arguments_json) if arguments_json.strip() else {}
+            if not isinstance(raw_ws, dict):
+                return "[Tool Error] Arguments must be a JSON object.", None
+            ws_query = str(cast(dict[str, Any], raw_ws).get("query") or "")
+        except ValueError as exc:
+            return f"[Tool Error] Invalid JSON arguments: {exc}", None
+        if tool_sandbox is not None and ws_query:
+            try:
+                tool_sandbox.log_store.check_text_guard(ws_query)
+            except SensitiveDataBlockedError as exc:
+                return f"[Tool Error] Blocked sensitive web_search query: {exc}", None
+        web_search_calls[0] += 1
         taint.mark_tainted(f"web_tool:{tool_name}")
         return await web_sandbox.execute_tool(tool_name, arguments_json), None
 
@@ -542,10 +596,17 @@ async def _dispatch_inhouse_tool(
                 return "[Tool Error] Arguments must be a JSON object.", None
             args = cast(dict[str, Any], raw_json)
             script_name = str(args.get("script_name") or "")
-            raw_script_args = cast(dict[str, Any], args.get("args") or {})
+            raw_script_args_obj: object = args.get("args")
+            if raw_script_args_obj is None:
+                raw_script_args: dict[str, Any] = {}
+            elif isinstance(raw_script_args_obj, dict):
+                raw_script_args = cast(dict[str, Any], raw_script_args_obj)
+            else:
+                return "[Tool Error] host script 'args' must be a JSON object.", None
             script_args = {str(k): str(v) for k, v in raw_script_args.items()}
             cwd = invocation.target_repo or Path.cwd()
-            out = host_sandbox.invoke(
+            out = await asyncio.to_thread(
+                host_sandbox.invoke,
                 script_name=script_name,
                 args=script_args,
                 cwd=cwd,
@@ -560,10 +621,16 @@ async def _dispatch_inhouse_tool(
                     None,
                 )
             return out, None
-        except (HostScriptError, ValueError) as exc:
+        except (HostScriptError, ValueError, OSError) as exc:
             return f"[Tool Error] {exc}", None
 
     # Default Tier 0 read-only local tools
     if tool_sandbox is None:
         return f"[Tool Error] Disallowed or unknown tool: {tool_name}", None
-    return tool_sandbox.execute_tool(tool_name, arguments_json), None
+    result = tool_sandbox.execute_tool(tool_name, arguments_json)
+    if tool_name == "read_file" and not result.startswith("[Tool Error]"):
+        # External target repository content is untrusted
+        taint.mark_tainted(f"repo_file:{invocation.task_id}")
+    elif tool_name == "search_log" and "external_untrusted" in result:
+        taint.mark_tainted(f"search_log:{invocation.task_id}")
+    return result, None

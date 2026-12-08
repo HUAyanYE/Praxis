@@ -6,10 +6,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from praxis.schemas.log import ULID_RE
 from praxis.schemas.worker import SizeTier
+from praxis.storage.atomic import file_lock
 
 RunMetricOutcome = Literal["succeeded", "paused_resumed", "aborted_loop", "failed"]
 
@@ -54,7 +55,10 @@ class TelemetryStore:
     def append(self, metric: RunMetric) -> None:
         self.runs_path.parent.mkdir(parents=True, exist_ok=True)
         line = metric.model_dump_json() + "\n"
-        with self.runs_path.open("a", encoding="utf-8", newline="\n") as fh:
+        with (
+            file_lock(self.runs_path),
+            self.runs_path.open("a", encoding="utf-8", newline="\n") as fh,
+        ):
             fh.write(line)
             fh.flush()
 
@@ -62,12 +66,15 @@ class TelemetryStore:
         if not self.runs_path.exists():
             return []
         metrics: list[RunMetric] = []
-        with self.runs_path.open("r", encoding="utf-8") as fh:
+        with self.runs_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for raw in fh:
                 stripped = raw.strip()
                 if not stripped:
                     continue
-                metric = RunMetric.model_validate_json(stripped)
+                try:
+                    metric = RunMetric.model_validate_json(stripped)
+                except (ValueError, ValidationError):
+                    continue
                 if metric.ts < since:
                     continue
                 if until is not None and metric.ts > until:

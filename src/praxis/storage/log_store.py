@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import threading
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -13,16 +15,32 @@ from ulid import ULID
 
 from praxis.errors import CorruptedLogLineError, SensitiveDataBlockedError
 from praxis.schemas.log import LogEvent, extract_searchable_text
-from praxis.storage.atomic import atomic_write_text
+from praxis.storage.atomic import atomic_write_text, file_lock
+from praxis.storage.path_guard import safe_resolve_under
 
 SHARD_RE = re.compile(r"^\d{4}-\d{2}\.jsonl$")
 
+_ULID_LOCK = threading.Lock()
+_LAST_ULID_BY_MS: dict[int, int] = {}
+_MAX_ULID_80 = (1 << 80) - 1
+
 
 def new_ulid(ts: datetime | None = None) -> str:
-    """Generate a 26-character monotonic-timestamp ULID string."""
-    if ts is None:
-        return str(ULID())
-    return str(ULID.from_datetime(ts))
+    """Generate a 26-character ULID that is strictly monotonic within each millisecond."""
+    candidate = ULID() if ts is None else ULID.from_datetime(ts)
+    ms = int(candidate.timestamp * 1000)
+    cand_int = int(candidate)
+    with _ULID_LOCK:
+        prev = _LAST_ULID_BY_MS.get(ms)
+        if prev is not None and cand_int <= prev:
+            low80 = prev & _MAX_ULID_80
+            if low80 < _MAX_ULID_80:
+                cand_int = prev + 1
+                candidate = ULID.from_int(cand_int)
+        if len(_LAST_ULID_BY_MS) > 1024:
+            _LAST_ULID_BY_MS.clear()
+        _LAST_ULID_BY_MS[ms] = int(candidate)
+    return str(candidate)
 
 
 class LogStore:
@@ -52,32 +70,67 @@ class LogStore:
         month_key = ts.astimezone(self.tz).strftime("%Y-%m")
         return self.events_dir / f"{month_key}.jsonl"
 
-    def _check_guard(self, event: LogEvent) -> None:
-        if not self._deny_regexes:
-            return
-        text = extract_searchable_text(event)
+    def check_text_guard(self, text: str) -> None:
+        """Raise SensitiveDataBlockedError if text matches any configured deny pattern."""
         for raw_pat, compiled in self._deny_regexes:
             if compiled.search(text):
                 raise SensitiveDataBlockedError(raw_pat)
 
+    def redact_text(self, text: str) -> str:
+        """Replace matches of configured deny patterns with `[REDACTED]`."""
+        redacted = text
+        for _, compiled in self._deny_regexes:
+            redacted = compiled.sub("[REDACTED]", redacted)
+        return redacted
+
+    def _check_guard(self, event: LogEvent) -> None:
+        if not self._deny_regexes:
+            return
+        # Scan both extracted text and full JSON payload so no field can bypass guard
+        raw = event.model_dump_json()
+        for raw_pat, compiled in self._deny_regexes:
+            if compiled.search(raw):
+                raise SensitiveDataBlockedError(raw_pat)
+
     def append(self, event: LogEvent, *, force: bool = False) -> Path:
-        """Validate guard patterns and append a single JSONL line."""
+        """Validate guard patterns and append a single JSONL line under exclusive file lock."""
         if not force:
             self._check_guard(event)
         shard = self._shard_path(event.ts)
         shard.parent.mkdir(parents=True, exist_ok=True)
         line = event.model_dump_json() + "\n"
-        with shard.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line)
-            fh.flush()
+        with file_lock(shard):
+            needs_leading_nl = False
+            if shard.exists() and shard.stat().st_size > 0:
+                with shard.open("rb") as rfh:
+                    rfh.seek(-1, os.SEEK_END)
+                    if rfh.read(1) != b"\n":
+                        needs_leading_nl = True
+            with shard.open("a", encoding="utf-8", newline="\n") as fh:
+                if needs_leading_nl:
+                    fh.write("\n")
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
         return shard
 
-    def write_transcript(self, filename: str, markdown_content: str) -> str:
-        """Persist raw verbatim conversation transcript and return relative POSIX path."""
+    def write_transcript(
+        self,
+        filename: str,
+        markdown_content: str,
+        *,
+        redact_sensitive: bool = True,
+    ) -> str:
+        """Persist raw conversation transcript inside transcripts_dir with path & secret guards."""
         self.transcripts_dir.mkdir(parents=True, exist_ok=True)
-        target = self.transcripts_dir / filename
-        atomic_write_text(target, markdown_content)
-        return f"transcripts/{filename}"
+        target, rel_posix = safe_resolve_under(
+            self.transcripts_dir,
+            filename,
+            require_single_segment=True,
+        )
+        safe_content = self.redact_text(markdown_content) if redact_sensitive else markdown_content
+        atomic_write_text(target, safe_content)
+        return f"transcripts/{rel_posix}"
 
     def _list_shards(self) -> list[Path]:
         if not self.events_dir.exists():
@@ -89,25 +142,46 @@ class LogStore:
         return shards
 
     def _iter_shard(self, shard: Path) -> Iterator[LogEvent]:
-        with shard.open("r", encoding="utf-8") as fh:
-            for line_no, raw_line in enumerate(fh, start=1):
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    yield LogEvent.model_validate_json(stripped)
-                except (ValidationError, ValueError) as exc:
-                    excerpt = stripped[:120]
-                    raise CorruptedLogLineError(shard, line_no, excerpt, str(exc)) from exc
+        line_no = 0
+        try:
+            with shard.open("r", encoding="utf-8-sig") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        yield LogEvent.model_validate_json(stripped)
+                    except (ValidationError, ValueError) as exc:
+                        excerpt = stripped[:120]
+                        raise CorruptedLogLineError(shard, line_no, excerpt, str(exc)) from exc
+        except UnicodeDecodeError as exc:
+            raise CorruptedLogLineError(
+                shard,
+                max(1, line_no + 1),
+                "<invalid UTF-8 bytes>",
+                str(exc),
+            ) from exc
 
     def iter_all(self) -> Iterator[LogEvent]:
         for shard in self._list_shards():
             yield from self._iter_shard(shard)
 
-    def _min_month_for_ulid(self, cursor: str) -> str:
-        cursor_dt = ULID.from_str(cursor).datetime.astimezone(self.tz)
-        buffered = cursor_dt - timedelta(days=35)
-        return buffered.strftime("%Y-%m")
+    def _collect_after_sorted(
+        self,
+        cursor: str | None,
+        *,
+        skip_system_audit: bool = False,
+    ) -> list[LogEvent]:
+        matched: list[LogEvent] = []
+        for shard in self._list_shards():
+            for event in self._iter_shard(shard):
+                if cursor is not None and event.id <= cursor:
+                    continue
+                if skip_system_audit and event.kind == "system_audit":
+                    continue
+                matched.append(event)
+        matched.sort(key=lambda e: e.id)
+        return matched
 
     def read_after(
         self,
@@ -117,28 +191,32 @@ class LogStore:
         max_chars: int = 150_000,
         skip_system_audit: bool = False,
     ) -> list[LogEvent]:
-        """Read events strictly after `cursor`, enforcing limit and char budget (>=1 item)."""
-        shards = self._list_shards()
-        if cursor is not None:
-            min_month = self._min_month_for_ulid(cursor)
-            shards = [s for s in shards if s.stem >= min_month]
-
+        """Read events strictly after `cursor` in strict ULID order with limit and char budget."""
+        ordered = self._collect_after_sorted(cursor, skip_system_audit=skip_system_audit)
         results: list[LogEvent] = []
         total_chars = 0
-        for shard in shards:
-            for event in self._iter_shard(shard):
-                if cursor is not None and event.id <= cursor:
-                    continue
-                if skip_system_audit and event.kind == "system_audit":
-                    continue
-                ev_chars = len(extract_searchable_text(event)) + 120
-                if results and (len(results) >= limit or total_chars + ev_chars > max_chars):
-                    return results
-                results.append(event)
-                total_chars += ev_chars
-                if len(results) >= limit:
-                    return results
+        for event in ordered:
+            ev_chars = len(extract_searchable_text(event)) + 120
+            if results and (len(results) >= limit or total_chars + ev_chars > max_chars):
+                return results
+            results.append(event)
+            total_chars += ev_chars
+            if len(results) >= limit:
+                return results
         return results
+
+    def read_tail_after(
+        self,
+        cursor: str | None,
+        *,
+        limit: int = 5,
+        skip_system_audit: bool = False,
+    ) -> list[LogEvent]:
+        """Return the most recent `limit` unprojected events after `cursor` in ULID order."""
+        if limit <= 0:
+            return []
+        ordered = self._collect_after_sorted(cursor, skip_system_audit=skip_system_audit)
+        return ordered[-limit:]
 
     def read_range(
         self,
@@ -147,13 +225,14 @@ class LogStore:
         *,
         skip_system_audit: bool = False,
     ) -> list[LogEvent]:
-        """Read all events with since <= ts <= until (ordered by shard/file order)."""
-        since_local = since.astimezone(self.tz)
-        min_month = (since_local - timedelta(days=35)).strftime("%Y-%m")
-        shards = [s for s in self._list_shards() if s.stem >= min_month]
+        """Read all events with since <= ts <= until (strictly sorted by ts, id)."""
+        if since.tzinfo is None or since.utcoffset() is None:
+            raise ValueError("read_range `since` must be timezone-aware.")
+        if until is not None and (until.tzinfo is None or until.utcoffset() is None):
+            raise ValueError("read_range `until` must be timezone-aware.")
 
         results: list[LogEvent] = []
-        for shard in shards:
+        for shard in self._list_shards():
             for event in self._iter_shard(shard):
                 if skip_system_audit and event.kind == "system_audit":
                     continue
@@ -162,30 +241,17 @@ class LogStore:
                 if until is not None and event.ts > until:
                     continue
                 results.append(event)
+        results.sort(key=lambda e: (e.ts, e.id))
         return results
 
     def latest_id(self) -> str | None:
-        """Return the last event ID across all shards, or None if log is empty."""
-        shards = self._list_shards()
-        for shard in reversed(shards):
-            last_event: LogEvent | None = None
+        """Return the lexicographically maximum event ID across all shards, or None."""
+        max_id: str | None = None
+        for shard in self._list_shards():
             for ev in self._iter_shard(shard):
-                last_event = ev
-            if last_event is not None:
-                return last_event.id
-        return None
+                if max_id is None or ev.id > max_id:
+                    max_id = ev.id
+        return max_id
 
     def count_after(self, cursor: str | None, *, skip_system_audit: bool = True) -> int:
-        shards = self._list_shards()
-        if cursor is not None:
-            min_month = self._min_month_for_ulid(cursor)
-            shards = [s for s in shards if s.stem >= min_month]
-        count = 0
-        for shard in shards:
-            for ev in self._iter_shard(shard):
-                if cursor is not None and ev.id <= cursor:
-                    continue
-                if skip_system_audit and ev.kind == "system_audit":
-                    continue
-                count += 1
-        return count
+        return len(self._collect_after_sorted(cursor, skip_system_audit=skip_system_audit))

@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+ULID_RE = re.compile(r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")
 
 TrustLevel = Literal["owner", "derived", "external_untrusted"]
 EventKind = Literal[
@@ -120,7 +120,7 @@ def extract_searchable_text(event: LogEvent) -> str:
         parts = [p.summary, *p.decisions]
         return "\n".join(part for part in parts if part)
     if isinstance(p, WorkerOutcomePayload):
-        parts = [p.summary]
+        parts = [p.summary, f"task:{p.task_id}", f"backend:{p.backend}"]
         if p.repo:
             parts.append(f"repo:{p.repo}")
         parts.extend(p.artifacts)

@@ -23,6 +23,16 @@ from praxis.errors import SandboxError
 _BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost"})
 _WHITESPACE_RE = re.compile(r"\s+")
 _MAX_REDIRECTS = 3
+_MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB hard streaming cap against OOM/zip bombs
+_ALLOWED_CONTENT_TYPE_PREFIXES = (
+    "text/",
+    "application/json",
+    "application/xml",
+    "application/xhtml+xml",
+    "application/javascript",
+    "application/rss+xml",
+    "application/atom+xml",
+)
 
 
 class _TextExtractor(HTMLParser):
@@ -100,8 +110,18 @@ class _DDGResultParser(HTMLParser):
 
 def _is_disallowed_ip(ip_str: str) -> bool:
     addr = ipaddress.ip_address(ip_str)
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and _is_disallowed_ip(str(addr.ipv4_mapped)):
+            return True
+        if addr.sixtofour is not None and _is_disallowed_ip(str(addr.sixtofour)):
+            return True
+        if addr.teredo is not None:
+            for teredo_ip in addr.teredo:
+                if _is_disallowed_ip(str(teredo_ip)):
+                    return True
     return (
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
@@ -232,6 +252,7 @@ class WebReadonlySandbox:
             timeout=self.timeout_sec,
             headers=headers,
             follow_redirects=False,
+            trust_env=False,
             transport=self._transport,
         )
 
@@ -300,6 +321,14 @@ class WebReadonlySandbox:
             )
             resp.raise_for_status()
             html_body = resp.text
+            if resp.status_code == 202 or (
+                "anomaly-modal" in html_body or "challenge-form" in html_body
+            ):
+                return (
+                    "[Search Notice] DuckDuckGo returned an anti-bot challenge "
+                    f"(HTTP {resp.status_code}). Set TAVILY_API_KEY or BRAVE_API_KEY "
+                    "for reliable web search."
+                )
         parser = _DDGResultParser()
         parser.feed(html_body)
         if not parser.results:
@@ -310,29 +339,54 @@ class WebReadonlySandbox:
         )
 
     async def fetch_url(self, url: str, *, max_chars: int = 10_000) -> str:
+        clamped_chars = max(256, min(32_000, max_chars))
         current_url = validate_public_url(url, resolver=self._dns_resolver)
         async with self._client() as client:
             for _ in range(_MAX_REDIRECTS + 1):
-                resp = await client.get(current_url)
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("location")
-                    if not location:
-                        break
-                    next_url = urljoin(current_url, location)
-                    current_url = validate_public_url(next_url, resolver=self._dns_resolver)
-                    continue
-                resp.raise_for_status()
-                content_type = (resp.headers.get("content-type") or "").lower()
-                if "html" in content_type or "<html" in resp.text[:500].lower():
-                    body = extract_clean_text(resp.text, max_chars=max_chars)
-                else:
-                    body = resp.text[:max_chars]
-                return f"[Source URL: {current_url}]\n{body}"
+                async with client.stream("GET", current_url) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location")
+                        if not location:
+                            break
+                        next_url = urljoin(current_url, location)
+                        current_url = validate_public_url(next_url, resolver=self._dns_resolver)
+                        continue
+                    resp.raise_for_status()
+                    raw_ct = resp.headers.get("content-type") or ""
+                    content_type = raw_ct.split(";")[0].strip().lower()
+                    if content_type and not content_type.startswith(_ALLOWED_CONTENT_TYPE_PREFIXES):
+                        raise SandboxError(
+                            f"Disallowed binary/non-text Content-Type {content_type!r} "
+                            f"in web_readonly."
+                        )
+                    collected = bytearray()
+                    truncated_bytes = False
+                    async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                        remaining = _MAX_FETCH_BYTES - len(collected)
+                        if remaining <= 0:
+                            truncated_bytes = True
+                            break
+                        if len(chunk) > remaining:
+                            collected.extend(chunk[:remaining])
+                            truncated_bytes = True
+                            break
+                        collected.extend(chunk)
+                    raw_text = collected.decode("utf-8", errors="replace")
+                    if "html" in content_type or "<html" in raw_text[:500].lower():
+                        body = extract_clean_text(raw_text, max_chars=clamped_chars)
+                    else:
+                        body = raw_text[:clamped_chars]
+                    if truncated_bytes:
+                        body += "\n\n[...response stream capped at 2 MiB...]"
+                    return f"[Source URL: {current_url}]\n{body}"
         raise SandboxError(f"Too many redirects fetching {url!r}.")
 
     async def execute_tool(self, name: str, arguments_json: str) -> str:
         try:
-            args: dict[str, Any] = json.loads(arguments_json) if arguments_json.strip() else {}
+            raw_parsed: object = json.loads(arguments_json) if arguments_json.strip() else {}
+            if not isinstance(raw_parsed, dict):
+                return "[Tool Error] Arguments must be a JSON object."
+            args = cast(dict[str, Any], raw_parsed)
         except ValueError as exc:
             return f"[Tool Error] Invalid JSON arguments: {exc}"
 
@@ -345,7 +399,7 @@ class WebReadonlySandbox:
                 url = str(args.get("url") or "")
                 max_chars = int(args.get("max_chars", 10_000) or 10_000)
                 return await self.fetch_url(url, max_chars=max_chars)
-        except (SandboxError, httpx.HTTPError, ValueError) as exc:
+        except (SandboxError, httpx.HTTPError, TypeError, ValueError) as exc:
             return f"[Tool Error] {exc}"
 
         return f"[Tool Error] Disallowed or unknown tool in web_readonly sandbox: {name}"

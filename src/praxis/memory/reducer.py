@@ -18,7 +18,6 @@ from praxis.schemas.state import (
     OpenQuestion,
     PendingLoop,
     RemoveConstraintOp,
-    ResolveQuestionOp,
     TouchThreadOp,
     TransientConstraint,
     UpsertLoopOp,
@@ -58,10 +57,22 @@ def _merge_source_logs(existing: list[str], new_id: str, max_items: int) -> list
     return merged
 
 
-def _op_priority(op: DeltaOp) -> int:
-    if isinstance(op, (CloseThreadOp, CloseLoopOp, RemoveConstraintOp, ResolveQuestionOp)):
-        return 0
-    return 1
+def _make_security_audit(
+    now: datetime,
+    detail: str,
+    related_ids: list[str],
+) -> LogEvent:
+    return LogEvent(
+        id=new_ulid(now),
+        ts=now,
+        kind="system_audit",
+        trust="derived",
+        payload=SystemAuditPayload(
+            action="security_op_rejected",
+            detail=detail,
+            related_ids=related_ids,
+        ),
+    )
 
 
 def reduce_state(
@@ -91,9 +102,11 @@ def reduce_state(
     audit_events: list[LogEvent] = []
     warnings: list[str] = []
 
-    ordered_ops = sorted(ops, key=_op_priority)
+    def _reject_untrusted(op: DeltaOp, detail: str, item_id: str) -> None:
+        rejected.append(RejectedOp(op=op, reason="untrusted_cannot_override_owner"))
+        audit_events.append(_make_security_audit(now, detail, [item_id, op.source_log_id]))
 
-    for op in ordered_ops:
+    for op in ops:
         # Invariant 1: source_log_id must exist in current batch
         ev = event_map.get(op.source_log_id)
         if ev is None:
@@ -106,25 +119,15 @@ def reduce_state(
         # Invariant 2 & 3: trust downgrade protection + field-level partial merge
         if isinstance(op, UpsertThreadOp):
             existing_t = threads.get(op.id)
-            if is_untrusted and existing_t is not None and existing_t.owner_locked:
-                rejected.append(RejectedOp(op=op, reason="untrusted_cannot_override_owner"))
-                audit_events.append(
-                    LogEvent(
-                        id=new_ulid(now),
-                        ts=now,
-                        kind="system_audit",
-                        trust="derived",
-                        payload=SystemAuditPayload(
-                            action="security_op_rejected",
-                            detail=f"Blocked untrusted upsert on owner_locked thread {op.id}",
-                            related_ids=[op.id, op.source_log_id],
-                        ),
-                    )
-                )
+            if is_untrusted and existing_t is not None:
+                _reject_untrusted(op, f"Blocked untrusted upsert on thread {op.id}", op.id)
                 continue
             prev_logs = existing_t.source_logs if existing_t else []
             owner_locked = (existing_t.owner_locked if existing_t else False) or (
                 ev.trust == "owner"
+            )
+            last_touched = (
+                max(existing_t.last_touched, ev_date) if existing_t is not None else ev_date
             )
             threads[op.id] = ActiveThread(
                 id=op.id,
@@ -132,7 +135,7 @@ def reduce_state(
                 status=op.status,
                 state=op.state,
                 next_action=op.next_action,
-                last_touched=ev_date,
+                last_touched=last_touched,
                 owner_locked=owner_locked,
                 source_logs=_merge_source_logs(
                     prev_logs, op.source_log_id, max_source_logs_per_item
@@ -142,20 +145,7 @@ def reduce_state(
 
         elif isinstance(op, CloseThreadOp):
             if is_untrusted:
-                rejected.append(RejectedOp(op=op, reason="untrusted_cannot_override_owner"))
-                audit_events.append(
-                    LogEvent(
-                        id=new_ulid(now),
-                        ts=now,
-                        kind="system_audit",
-                        trust="derived",
-                        payload=SystemAuditPayload(
-                            action="security_op_rejected",
-                            detail=f"Blocked untrusted close_thread on {op.id}",
-                            related_ids=[op.id, op.source_log_id],
-                        ),
-                    )
-                )
+                _reject_untrusted(op, f"Blocked untrusted close_thread on {op.id}", op.id)
                 continue
             existing_t = threads.get(op.id)
             if existing_t is None:
@@ -196,6 +186,9 @@ def reduce_state(
 
         elif isinstance(op, UpsertLoopOp):
             existing_l = loops.get(op.id)
+            if is_untrusted:
+                _reject_untrusted(op, f"Blocked untrusted upsert on loop {op.id}", op.id)
+                continue
             prev_logs = existing_l.source_logs if existing_l else []
             loops[op.id] = PendingLoop(
                 id=op.id,
@@ -208,6 +201,9 @@ def reduce_state(
             applied.append(op)
 
         elif isinstance(op, CloseLoopOp):
+            if is_untrusted:
+                _reject_untrusted(op, f"Blocked untrusted close_loop on {op.id}", op.id)
+                continue
             if op.id not in loops:
                 rejected.append(RejectedOp(op=op, reason="target_not_found"))
                 continue
@@ -216,28 +212,25 @@ def reduce_state(
 
         elif isinstance(op, AddConstraintOp):
             existing_c = constraints.get(op.id)
-            if is_untrusted and existing_c is not None and existing_c.trust == "owner":
-                rejected.append(RejectedOp(op=op, reason="untrusted_cannot_override_owner"))
-                audit_events.append(
-                    LogEvent(
-                        id=new_ulid(now),
-                        ts=now,
-                        kind="system_audit",
-                        trust="derived",
-                        payload=SystemAuditPayload(
-                            action="security_op_rejected",
-                            detail=f"Blocked untrusted overwrite on owner constraint {op.id}",
-                            related_ids=[op.id, op.source_log_id],
-                        ),
-                    )
+            if is_untrusted and existing_c is not None and existing_c.trust in ("owner", "derived"):
+                _reject_untrusted(
+                    op,
+                    f"Blocked untrusted overwrite on protected constraint {op.id}",
+                    op.id,
                 )
                 continue
             prev_logs = existing_c.source_logs if existing_c else []
+            # Never downgrade an owner constraint to derived
+            resolved_trust = (
+                "owner"
+                if (existing_c is not None and existing_c.trust == "owner")
+                else ev.trust
+            )
             constraints[op.id] = TransientConstraint(
                 id=op.id,
                 content=op.content,
                 expires_at=op.expires_at,
-                trust=ev.trust,
+                trust=resolved_trust,
                 source_logs=_merge_source_logs(
                     prev_logs, op.source_log_id, max_source_logs_per_item
                 ),
@@ -246,20 +239,7 @@ def reduce_state(
 
         elif isinstance(op, RemoveConstraintOp):
             if is_untrusted:
-                rejected.append(RejectedOp(op=op, reason="untrusted_cannot_override_owner"))
-                audit_events.append(
-                    LogEvent(
-                        id=new_ulid(now),
-                        ts=now,
-                        kind="system_audit",
-                        trust="derived",
-                        payload=SystemAuditPayload(
-                            action="security_op_rejected",
-                            detail=f"Blocked untrusted remove_constraint on {op.id}",
-                            related_ids=[op.id, op.source_log_id],
-                        ),
-                    )
-                )
+                _reject_untrusted(op, f"Blocked untrusted remove_constraint on {op.id}", op.id)
                 continue
             if op.id not in constraints:
                 rejected.append(RejectedOp(op=op, reason="target_not_found"))
@@ -269,11 +249,17 @@ def reduce_state(
 
         elif isinstance(op, UpsertQuestionOp):
             existing_q = questions.get(op.id)
+            if is_untrusted:
+                _reject_untrusted(op, f"Blocked untrusted upsert on question {op.id}", op.id)
+                continue
             prev_logs = existing_q.source_logs if existing_q else []
+            last_touched = (
+                max(existing_q.last_touched, ev_date) if existing_q is not None else ev_date
+            )
             questions[op.id] = OpenQuestion(
                 id=op.id,
                 question=op.question,
-                last_touched=ev_date,
+                last_touched=last_touched,
                 source_logs=_merge_source_logs(
                     prev_logs, op.source_log_id, max_source_logs_per_item
                 ),
@@ -281,6 +267,9 @@ def reduce_state(
             applied.append(op)
 
         else:
+            if is_untrusted:
+                _reject_untrusted(op, f"Blocked untrusted resolve_question on {op.id}", op.id)
+                continue
             existing_q = questions.get(op.id)
             if existing_q is None:
                 rejected.append(RejectedOp(op=op, reason="target_not_found"))
@@ -346,8 +335,14 @@ def reduce_state(
                 f"waiting_for={lp.waiting_for!r})"
             )
 
-    # Invariant 5: atomic cursor advancement & non-blocking char budget warning
-    new_cursor = batch_events[-1].id if batch_events else state.last_log_cursor
+    # Invariant 5: atomic monotonic cursor advancement & non-blocking char budget warning
+    batch_max_id = max((e.id for e in batch_events), default=None)
+    if batch_max_id is not None and (
+        state.last_log_cursor is None or batch_max_id > state.last_log_cursor
+    ):
+        new_cursor: str | None = batch_max_id
+    else:
+        new_cursor = state.last_log_cursor
     new_state = ActiveStateL1(
         schema_version=1,
         updated_at=now,

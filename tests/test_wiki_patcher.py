@@ -275,8 +275,9 @@ def test_append_section_preserves_markdown_table_continuity(tmp_path: Path) -> N
     )
     assert len(patches) == 1
     assert patches[0].new_content is not None
+    normalized_content = patches[0].new_content.replace("\r\n", "\n")
     assert (
         "| `10-Topics/agent/` | Agent |\n| `10-Topics/control/` | Control |\n"
-        in patches[0].new_content
+        in normalized_content
     )
-    assert "\n\n| `10-Topics/control/`" not in patches[0].new_content
+    assert "\n\n| `10-Topics/control/`" not in normalized_content

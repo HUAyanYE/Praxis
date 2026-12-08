@@ -1,9 +1,8 @@
-"""Four-tier deterministic physical sandboxes (M4).
+"""Three-tier deterministic physical sandboxes (M4).
 
-Tier 0: tool_readonly       (in-process read-only tools only; zero shell/write/http)
-Tier 1: worktree_native     (isolated git worktree + info/exclude + sanitized env)
-Tier 2: container_isolated  (unprivileged Docker; fails hard if unavailable, zero host fallback)
-Tier 3: host_gated          (whitelisted host-scripts.toml + regex args + argv exec + gatekeeper)
+Tier 0: tool_readonly / web_readonly (in-process read-only tools only; zero shell/write)
+Tier 1: worktree_native              (isolated git worktree + info/exclude + sanitized env)
+Tier 2: host_gated                   (whitelisted host-scripts.toml + regex args + argv exec)
 """
 
 from __future__ import annotations
@@ -27,14 +26,14 @@ from praxis.errors import (
     HostScriptError,
     PathTraversalError,
     SandboxError,
-    SandboxUnavailableError,
 )
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext, evaluate_policy
 from praxis.schemas.approval import ApprovalTicket, HostCmdActionPayload
-from praxis.storage.atomic import atomic_write_text
+from praxis.storage.atomic import atomic_write_text, file_lock
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore
+from praxis.storage.path_guard import DEFAULT_BLOCKED_SEGMENTS, safe_resolve_under
 from praxis.storage.wiki_reader import WikiReader
 from praxis.workers.skills import (
     SKILLS_WORKTREE_DIRNAME,
@@ -44,6 +43,8 @@ from praxis.workers.skills import (
 )
 
 CONTEXT_FILENAME = ".praxis_context.md"
+PROMPT_FILENAME = ".praxis_prompt.md"
+_DISALLOWED_WINDOWS_SCRIPT_SUFFIXES = frozenset({".bat", ".cmd"})
 READ_SKILL_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -67,9 +68,7 @@ READ_SKILL_TOOL_SCHEMA: dict[str, Any] = {
         },
     },
 }
-_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_BLOCKED_REPO_SEGMENTS = frozenset({".git"})
 
 
 class ActiveTimer:
@@ -188,27 +187,25 @@ class ToolReadonlySandbox:
     def read_repo_file(self, rel_path: str, *, max_chars: int = 32_000) -> str:
         if self.repo_root is None:
             raise PathTraversalError(rel_path, "no target_repo mounted in tool_readonly sandbox")
-        normalized = rel_path.replace("\\", "/").strip()
-        if not normalized or normalized.startswith("/") or _DRIVE_PREFIX_RE.match(normalized):
-            raise PathTraversalError(rel_path, "absolute or empty path is forbidden")
-        if ".." in [p for p in normalized.split("/") if p]:
-            raise PathTraversalError(rel_path, "path traversal '..' is forbidden")
-        candidate = (self.repo_root / normalized).resolve()
-        if not candidate.is_relative_to(self.repo_root):
-            raise PathTraversalError(rel_path, "escapes mounted target_repo root")
-        rel = candidate.relative_to(self.repo_root)
-        if any(part in _BLOCKED_REPO_SEGMENTS for part in rel.parts):
-            raise PathTraversalError(rel_path, "access to .git internals is forbidden")
+        candidate, _ = safe_resolve_under(
+            self.repo_root,
+            rel_path,
+            blocked_segments=DEFAULT_BLOCKED_SEGMENTS,
+        )
         if not candidate.is_file():
             raise FileNotFoundError(f"Repository file not found: {rel_path}")
-        text = candidate.read_text(encoding="utf-8", errors="replace")
+        with candidate.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            text = fh.read(max_chars + 1)
         if len(text) > max_chars:
             return text[:max_chars] + f"\n\n[...truncated at {max_chars} chars...]"
         return text
 
     def execute_tool(self, name: str, arguments_json: str) -> str:
         try:
-            args: dict[str, Any] = json.loads(arguments_json) if arguments_json.strip() else {}
+            raw_parsed: object = json.loads(arguments_json) if arguments_json.strip() else {}
+            if not isinstance(raw_parsed, dict):
+                return "[Tool Error] Arguments must be a JSON object."
+            args = cast(dict[str, Any], raw_parsed)
         except ValueError as exc:
             return f"[Tool Error] Invalid JSON arguments: {exc}"
 
@@ -221,8 +218,11 @@ class ToolReadonlySandbox:
 
         if name == "search_log":
             query = str(args.get("query") or "")
-            days = int(args.get("days", 30) or 30)
-            limit = int(args.get("limit", 8) or 8)
+            try:
+                days = int(args.get("days", 30) or 30)
+                limit = int(args.get("limit", 8) or 8)
+            except (TypeError, ValueError):
+                return "[Tool Error] days and limit must be integers."
             hits = self.index_db.search(
                 query,
                 log_store=self.log_store,
@@ -269,6 +269,7 @@ class WorktreeLease:
     branch_name: str
     context_file: Path
     skills_dir: Path | None = None
+    base_sha: str = ""
 
 
 def build_sanitized_env(
@@ -290,10 +291,11 @@ def _git_run(repo_dir: Path, args: Sequence[str]) -> subprocess.CompletedProcess
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
     )
 
 
-def _ensure_info_exclude(repo_dir: Path, pattern: str) -> None:
+def ensure_info_exclude(repo_dir: Path, pattern: str) -> None:
     res = _git_run(repo_dir, ["rev-parse", "--git-common-dir"])
     if res.returncode != 0:
         raise SandboxError(f"Failed to resolve git common dir: {res.stderr.strip()}")
@@ -301,11 +303,16 @@ def _ensure_info_exclude(repo_dir: Path, pattern: str) -> None:
     common_dir = common_raw if common_raw.is_absolute() else (repo_dir / common_raw).resolve()
     exclude_file = common_dir / "info" / "exclude"
     exclude_file.parent.mkdir(parents=True, exist_ok=True)
-    existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
-    existing_lines = {ln.strip() for ln in existing.splitlines()}
-    if pattern not in existing_lines:
-        prefix = existing if (not existing or existing.endswith("\n")) else existing + "\n"
-        atomic_write_text(exclude_file, f"{prefix}{pattern}\n")
+    with file_lock(exclude_file):
+        existing = (
+            exclude_file.read_text(encoding="utf-8", errors="replace")
+            if exclude_file.exists()
+            else ""
+        )
+        existing_lines = {ln.strip() for ln in existing.splitlines()}
+        if pattern not in existing_lines:
+            prefix = existing if (not existing or existing.endswith("\n")) else existing + "\n"
+            atomic_write_text(exclude_file, f"{prefix}{pattern}\n")
 
 
 def prepare_worktree_native(
@@ -335,17 +342,29 @@ def prepare_worktree_native(
             f"{add_res.stderr.strip() or add_res.stdout.strip()}"
         )
 
-    _ensure_info_exclude(wt_path, CONTEXT_FILENAME)
-    context_file = wt_path / CONTEXT_FILENAME
-    atomic_write_text(context_file, context_markdown)
-    staged_skills, exclude_patterns = stage_skills_into_worktree(
-        wt_path,
-        skills,
-        mount_dir=skill_mount_dir,
-        dir_prefix=skill_dir_prefix,
-    )
-    for pattern in exclude_patterns:
-        _ensure_info_exclude(wt_path, pattern)
+    try:
+        head_res = _git_run(wt_path, ["rev-parse", "HEAD"])
+        base_sha = head_res.stdout.strip() if head_res.returncode == 0 else ""
+
+        ensure_info_exclude(wt_path, CONTEXT_FILENAME)
+        context_file = wt_path / CONTEXT_FILENAME
+        atomic_write_text(context_file, context_markdown)
+        staged_skills, exclude_patterns = stage_skills_into_worktree(
+            wt_path,
+            skills,
+            mount_dir=skill_mount_dir,
+            dir_prefix=skill_dir_prefix,
+        )
+        for pattern in exclude_patterns:
+            ensure_info_exclude(wt_path, pattern)
+    except BaseException:
+        # Roll back orphan worktree + branch if staging fails
+        _git_run(repo_root, ["worktree", "remove", "--force", str(wt_path)])
+        _git_run(repo_root, ["worktree", "prune"])
+        _git_run(repo_root, ["branch", "-D", branch_name])
+        if wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+        raise
 
     return WorktreeLease(
         task_id=task_id,
@@ -354,17 +373,26 @@ def prepare_worktree_native(
         branch_name=branch_name,
         context_file=context_file,
         skills_dir=staged_skills,
+        base_sha=base_sha,
     )
 
 
-def clean_worktrees(worktrees_root: Path, *, force: bool = False) -> list[str]:
-    """Remove clean (or forced) Praxis worktrees under worktrees_root."""
+def clean_worktrees(
+    worktrees_root: Path,
+    *,
+    force: bool = False,
+    protected_task_ids: set[str] | None = None,
+) -> list[str]:
+    """Remove clean (or forced) Praxis worktrees and their praxis/<task_id> branches."""
     root_wt = worktrees_root.expanduser().resolve()
     if not root_wt.exists():
         return []
+    protected = protected_task_ids or set()
     removed: list[str] = []
     for entry in sorted(root_wt.iterdir()):
         if not entry.is_dir():
+            continue
+        if entry.name in protected:
             continue
         status = _git_run(entry, ["status", "--porcelain"])
         is_dirty = status.returncode == 0 and bool(status.stdout.strip())
@@ -383,6 +411,7 @@ def clean_worktrees(worktrees_root: Path, *, force: bool = False) -> list[str]:
             rm_res = _git_run(parent_repo, rm_args)
             if rm_res.returncode == 0:
                 _git_run(parent_repo, ["worktree", "prune"])
+                _git_run(parent_repo, ["branch", "-D", f"praxis/{entry.name}"])
                 removed.append(entry.name)
                 continue
         if force:
@@ -392,69 +421,7 @@ def clean_worktrees(worktrees_root: Path, *, force: bool = False) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Tier 2: container_isolated
-# ---------------------------------------------------------------------------
-
-
-def ensure_docker_available(
-    *,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> None:
-    """Verify Docker daemon availability; fail hard rather than degrading to host execution."""
-    try:
-        res = runner(
-            ["docker", "info"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
-        raise SandboxUnavailableError(
-            f"container_isolated requires Docker, but docker binary/daemon is unavailable: {exc}. "
-            "Refusing to degrade to unsandboxed host execution."
-        ) from exc
-
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or "").strip()[:240]
-        raise SandboxUnavailableError(
-            f"container_isolated requires a running Docker daemon (docker info failed: {detail}). "
-            "Refusing to degrade to unsandboxed host execution."
-        )
-
-
-def build_container_argv(
-    *,
-    worktree_path: Path,
-    image: str,
-    command_argv: Sequence[str],
-    env: Mapping[str, str] | None = None,
-) -> list[str]:
-    """Construct unprivileged, network-isolated Docker invocation mounting ONLY the worktree."""
-    argv = [
-        "docker",
-        "run",
-        "--rm",
-        "--network=none",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--read-only",
-        "--tmpfs",
-        "/tmp",
-        "-v",
-        f"{worktree_path.resolve()}:/workspace",
-        "-w",
-        "/workspace",
-    ]
-    for key, val in (env or {}).items():
-        argv.extend(["-e", f"{key}={val}"])
-    argv.append(image)
-    argv.extend(command_argv)
-    return argv
-
-
-# ---------------------------------------------------------------------------
-# Tier 3: host_gated
+# Tier 2: host_gated
 # ---------------------------------------------------------------------------
 
 
@@ -466,10 +433,19 @@ class HostScriptSpec(BaseModel):
     require_approval: bool = True
 
 
+def _assert_safe_host_executable(executable: str, script_name: str) -> None:
+    suffix = Path(executable).suffix.lower()
+    if suffix in _DISALLOWED_WINDOWS_SCRIPT_SUFFIXES:
+        raise HostScriptError(
+            f"Host script {script_name!r} uses disallowed batch wrapper {executable!r} "
+            "(.bat/.cmd implicitly invokes cmd.exe even with shell=False)."
+        )
+
+
 def load_host_scripts(host_scripts_path: Path) -> dict[str, HostScriptSpec]:
     if not host_scripts_path.exists():
         return {}
-    raw: dict[str, Any] = tomllib.loads(host_scripts_path.read_text(encoding="utf-8"))
+    raw: dict[str, Any] = tomllib.loads(host_scripts_path.read_text(encoding="utf-8-sig"))
     scripts_obj: object = raw.get("scripts")
     if scripts_obj is None:
         return {}
@@ -486,23 +462,54 @@ def execute_host_cmd_payload(
     payload: HostCmdActionPayload,
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    host_scripts_path: Path | None = None,
+    timeout_sec: int = 60,
 ) -> str:
     """Deterministically execute an approved host_cmd payload via argv list (shell=False)."""
-    res = runner(
-        payload.resolved_argv,
-        cwd=payload.cwd,
-        shell=False,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+    _assert_safe_host_executable(payload.resolved_argv[0], payload.script_name)
+
+    if host_scripts_path is not None:
+        scripts = load_host_scripts(host_scripts_path)
+        spec = scripts.get(payload.script_name)
+        if spec is None:
+            raise HostScriptError(
+                f"Host script {payload.script_name!r} is no longer registered in "
+                f"{host_scripts_path}."
+            )
+        if spec.command[0] != payload.resolved_argv[0]:
+            raise HostScriptError(
+                f"Host script {payload.script_name!r} executable changed since approval "
+                f"({payload.resolved_argv[0]!r} vs {spec.command[0]!r})."
+            )
+
+    try:
+        res = runner(
+            payload.resolved_argv,
+            cwd=payload.cwd,
+            shell=False,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HostScriptError(
+            f"Host script {payload.script_name!r} timed out after {timeout_sec}s."
+        ) from exc
+    except OSError as exc:
+        raise HostScriptError(
+            f"Host script {payload.script_name!r} failed to launch: {exc}"
+        ) from exc
+
     if res.returncode != 0:
-        detail = (res.stderr or res.stdout or "").strip()[:300]
+        detail = (res.stderr or res.stdout or "").strip()[:500]
         raise HostScriptError(
             f"Host script {payload.script_name!r} failed (exit={res.returncode}): {detail}"
         )
-    out_excerpt = (res.stdout or "").strip()[:200]
+    out_excerpt = (res.stdout or "").strip()[:2000]
     return f"exit=0 {out_excerpt}".strip()
 
 
@@ -515,10 +522,14 @@ class HostGatedSandbox:
         host_scripts_path: Path,
         approval_queue: ApprovalQueue,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        allowed_cwd: Path | None = None,
+        timeout_sec: int = 60,
     ) -> None:
         self.host_scripts_path = host_scripts_path
         self.approval_queue = approval_queue
         self._runner = runner
+        self.allowed_cwd = allowed_cwd.expanduser().resolve() if allowed_cwd is not None else None
+        self.timeout_sec = timeout_sec
 
     def prepare_argv(
         self,
@@ -531,6 +542,7 @@ class HostGatedSandbox:
             raise HostScriptError(
                 f"Host script {script_name!r} is not registered in {self.host_scripts_path}."
             )
+        _assert_safe_host_executable(spec.command[0], script_name)
 
         required_keys: set[str] = set()
         for token in spec.command:
@@ -557,6 +569,7 @@ class HostGatedSandbox:
         resolved_argv = [
             _PLACEHOLDER_RE.sub(lambda m: args[m.group(1)], token) for token in spec.command
         ]
+        _assert_safe_host_executable(resolved_argv[0], script_name)
         return spec, resolved_argv
 
     def invoke(
@@ -570,6 +583,14 @@ class HostGatedSandbox:
         task_id: str | None = None,
     ) -> str | ApprovalTicket:
         """Validate whitelist & policy; execute directly only if clean & allow, else enqueue."""
+        resolved_cwd = cwd.expanduser().resolve()
+        if not resolved_cwd.is_dir():
+            raise HostScriptError(f"Host script cwd does not exist: {resolved_cwd}")
+        if self.allowed_cwd is not None and not resolved_cwd.is_relative_to(self.allowed_cwd):
+            raise HostScriptError(
+                f"Host script cwd {resolved_cwd} escapes allowed root {self.allowed_cwd}."
+            )
+
         spec, resolved_argv = self.prepare_argv(script_name, args)
         decision = evaluate_policy(
             "host_cmd",
@@ -583,10 +604,14 @@ class HostGatedSandbox:
         payload = HostCmdActionPayload(
             script_name=script_name,
             resolved_argv=resolved_argv,
-            cwd=str(cwd.resolve()),
+            cwd=str(resolved_cwd),
         )
         if decision == "allow":
-            return execute_host_cmd_payload(payload, runner=self._runner)
+            return execute_host_cmd_payload(
+                payload,
+                runner=self._runner,
+                timeout_sec=self.timeout_sec,
+            )
 
         preview = f"cwd: {payload.cwd}\nargv: {payload.resolved_argv}"
         return self.approval_queue.enqueue(

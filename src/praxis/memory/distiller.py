@@ -11,7 +11,7 @@ from praxis.config import PraxisConfig
 from praxis.errors import ApprovalStateError, PathTraversalError, WikiPatchError
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext, evaluate_policy
-from praxis.gatekeeper.wiki_patcher import compile_ops
+from praxis.gatekeeper.wiki_patcher import compile_ops, safe_wiki_path
 from praxis.llm.client import LLMClientProtocol
 from praxis.schemas.approval import (
     ApprovalTicket,
@@ -122,16 +122,17 @@ class DistillResult(BaseModel):
 def ticket_group_key(rel_path: str) -> str:
     """Group Wiki edits by top-level governance boundary for fine-grained approval."""
     normalized = rel_path.replace("\\", "/").strip()
-    parts = [p for p in normalized.split("/") if p]
+    parts = [p for p in normalized.split("/") if p and p != "."]
     if not parts:
         return "other"
-    if normalized == "AGENTS.md":
+    first_lower = parts[0].lower()
+    if len(parts) == 1 and first_lower == "agents.md":
         return "AGENTS.md"
-    if parts[0] == "00-Me":
+    if first_lower == "00-me":
         return "00-Me"
-    if parts[0] == "20-Inbox":
+    if first_lower == "20-inbox":
         return "20-Inbox"
-    if parts[0] == "10-Topics":
+    if first_lower == "10-topics":
         if len(parts) >= 2:
             return f"10-Topics/{parts[1]}"
         return "10-Topics"
@@ -206,6 +207,7 @@ class Distiller:
         self,
         candidates: list[DistillCandidate],
         events: list[LogEvent],
+        warnings: list[str] | None = None,
     ) -> tuple[TaintContext, set[str]]:
         taint = TaintContext()
         event_by_id: dict[str, LogEvent] = {}
@@ -217,7 +219,6 @@ class Distiller:
         missing_candidate_log_ids: set[str] = set()
         for c in candidates:
             for lid in c.source_logs:
-                valid_ids.add(lid)
                 if lid not in event_by_id:
                     missing_candidate_log_ids.add(lid)
 
@@ -225,9 +226,18 @@ class Distiller:
             for ev in self.log_store.iter_all():
                 if ev.id in missing_candidate_log_ids:
                     taint.observe_trust(ev.trust, ev.id)
+                    valid_ids.add(ev.id)
                     missing_candidate_log_ids.discard(ev.id)
                     if not missing_candidate_log_ids:
                         break
+
+        # Fail closed: unverified candidate source_logs cannot be treated as clean or valid
+        for unverified_id in sorted(missing_candidate_log_ids):
+            taint.mark_tainted(f"unverified_candidate_log:{unverified_id}")
+            if warnings is not None:
+                warnings.append(
+                    f"Candidate referenced missing log ID {unverified_id!r}; marked run tainted."
+                )
 
         return taint, valid_ids
 
@@ -268,6 +278,8 @@ class Distiller:
         days: int | None = None,
     ) -> DistillResult:
         lookback = days if days is not None else self.config.distiller.lookback_days
+        if lookback < 1:
+            raise ValueError(f"distill lookback days must be >= 1, got {lookback}.")
         max_files = self.config.distiller.max_wiki_files_per_run
 
         candidates = self.state_store.load_unconsumed_distill_candidates()
@@ -279,8 +291,10 @@ class Distiller:
                 nothing_to_distill_reason="No recent logs or unconsumed distill candidates."
             )
 
-        taint, valid_log_ids = self._collect_taint_and_valid_ids(candidates, events)
         warnings: list[str] = []
+        taint, valid_log_ids = self._collect_taint_and_valid_ids(
+            candidates, events, warnings=warnings
+        )
 
         # --- Stage A: Coarse routing against resident files + available file catalog ---
         resident = self.wiki_reader.load_resident_files()
@@ -325,6 +339,12 @@ class Distiller:
                 f"## [Core Principles (00-Me/principles.md)]\n"
                 f"{resident['00-Me/principles.md'].strip()}"
             )
+        if resident.get("AGENTS.md", "").strip():
+            stage_b_parts.append(f"## [Wiki Map (AGENTS.md)]\n{resident['AGENTS.md'].strip()}")
+        stage_b_parts.append(
+            "## [All Existing PersonalWiki Markdown Files]\n"
+            + ("\n".join(f"- {p}" for p in available_files) or "(none)")
+        )
         stage_b_parts.append(f"## [Inputs to Distill]\n{inputs_block}")
 
         read_files: list[str] = []
@@ -351,7 +371,8 @@ class Distiller:
             warnings=warnings,
         )
 
-        # Deterministic validation of BeliefConflict evidence IDs
+        # Deterministic validation of BeliefConflict evidence IDs and target paths
+        edit_targets = {op.rel_path.replace("\\", "/").strip() for op in stage_b_out.wiki_edits}
         verified_conflicts: list[BeliefConflict] = []
         for conflict in stage_b_out.belief_conflicts:
             if conflict.new_evidence_log_id not in valid_log_ids:
@@ -360,9 +381,24 @@ class Distiller:
                     f"{conflict.new_evidence_log_id!r} for {conflict.wiki_rel_path!r}."
                 )
                 continue
+            norm_conflict_path = conflict.wiki_rel_path.replace("\\", "/").strip()
+            if norm_conflict_path not in available_set and norm_conflict_path not in edit_targets:
+                warnings.append(
+                    f"Dropped belief_conflict targeting nonexistent wiki path "
+                    f"{conflict.wiki_rel_path!r}."
+                )
+                continue
             verified_conflicts.append(conflict)
 
         if not stage_b_out.wiki_edits:
+            if candidates:
+                self.state_store.mark_distill_candidates_consumed(
+                    [c.candidate_id for c in candidates]
+                )
+                warnings.append(
+                    f"Dismissed {len(candidates)} distill candidate(s) after Stage B proposed "
+                    "no PersonalWiki edits."
+                )
             return DistillResult(
                 events_scanned=len(events),
                 candidates_scanned=len(candidates),
@@ -377,23 +413,37 @@ class Distiller:
                 ),
             )
 
-        # Group edits by target governance directory so user can approve/reject granularly
-        grouped_ops: dict[str, list[WikiEditOp]] = defaultdict(list)
+        # Resolve symlinks & group edits by canonical governance boundary
+        grouped_ops: dict[str, list[tuple[str, WikiEditOp]]] = defaultdict(list)
         for op in stage_b_out.wiki_edits:
-            grouped_ops[ticket_group_key(op.rel_path)].append(op)
+            try:
+                norm_rel, _ = safe_wiki_path(self.config.paths.wiki_dir, op.rel_path)
+            except PathTraversalError as exc:
+                warnings.append(f"Policy denied unsafe wiki edit path {op.rel_path!r}: {exc}")
+                continue
+            grouped_ops[ticket_group_key(norm_rel)].append((norm_rel, op))
+
+        # Build deduplication map of existing pending wiki_apply_patch target file sets
+        pending_target_sets: dict[frozenset[str], str] = {}
+        for existing_ticket in self.approval_queue.list_pending(now=now):
+            if isinstance(existing_ticket.action_payload, WikiPatchActionPayload):
+                target_set = frozenset(
+                    p.rel_path.lower() for p in existing_ticket.action_payload.patches
+                )
+                pending_target_sets[target_set] = existing_ticket.approval_id
 
         candidate_ids = [c.candidate_id for c in candidates]
         source_log_list = sorted(valid_log_ids)
         tickets_created: list[ApprovalTicket] = []
 
-        for group, group_ops in grouped_ops.items():
-            # Evaluate deterministic policy on every target in the group
+        for group, group_entries in grouped_ops.items():
+            # Evaluate deterministic policy on canonical resolved paths in the group
             denied_paths = [
-                op.rel_path
-                for op in group_ops
+                norm_rel
+                for norm_rel, _ in group_entries
                 if evaluate_policy(
                     "wiki_apply_patch",
-                    op.rel_path,
+                    norm_rel,
                     tainted=taint.tainted,
                     auto_allow_clean_inbox_write=self.config.gatekeeper.auto_allow_clean_inbox_write,
                 )
@@ -405,10 +455,20 @@ class Distiller:
                 )
                 continue
 
+            group_ops = [op for _, op in group_entries]
             try:
                 compiled_patches = compile_ops(self.config.paths.wiki_dir, group_ops)
             except (WikiPatchError, PathTraversalError) as exc:
                 warnings.append(f"Skipped group {group!r} due to patch compile error: {exc}")
+                continue
+
+            patch_target_set = frozenset(p.rel_path.lower() for p in compiled_patches)
+            if patch_target_set in pending_target_sets:
+                dup_id = pending_target_sets[patch_target_set]
+                warnings.append(
+                    f"Skipped duplicate pending wiki_apply_patch for group {group!r} "
+                    f"(already pending as {dup_id})."
+                )
                 continue
 
             group_files = {p.rel_path for p in compiled_patches}
@@ -435,10 +495,11 @@ class Distiller:
             ticket = self.approval_queue.enqueue(
                 action_payload=action_payload,
                 preview=preview,
-                reason=f"Distill L2->L3 update for {group} ({len(compiled_patches)} file(s))",
+                reason=f"Distill L2->L3 update for {group} ({len(compiled_patches)} file(s))"[:300],
                 tainted=taint.tainted,
                 now=now,
             )
+            pending_target_sets[patch_target_set] = ticket.approval_id
             tickets_created.append(ticket)
 
         return DistillResult(
@@ -463,6 +524,8 @@ class Distiller:
         clean_instruction = instruction.strip()
         if not clean_instruction:
             raise ValueError("Revision instruction must not be empty.")
+        # Fail fast if revision instruction violates sensitive-data guard (before LLM or mutations)
+        self.log_store.check_text_guard(clean_instruction)
 
         orig_ticket = self.approval_queue.verify_pending_unmodified(approval_id, now=now)
         orig_payload = orig_ticket.action_payload
@@ -474,8 +537,10 @@ class Distiller:
 
         resident = self.wiki_reader.load_resident_files()
         available_files = self.wiki_reader.list_markdown_files()
+        available_set = set(available_files)
         warnings: list[str] = []
         read_files: list[str] = []
+        loaded_disk_files: set[str] = set()
 
         prompt_parts: list[str] = []
         if resident.get("00-Me/principles.md", "").strip():
@@ -492,15 +557,30 @@ class Distiller:
 
         # Include current disk contents of any existing files touched by the original draft
         for patch in orig_payload.patches:
-            if patch.op in ("modify", "delete"):
+            if patch.op in ("modify", "delete") and patch.rel_path not in loaded_disk_files:
                 try:
                     disk_text = self.wiki_reader.read_file(patch.rel_path)
                     read_files.append(patch.rel_path)
+                    loaded_disk_files.add(patch.rel_path)
                     prompt_parts.append(
                         f"## [Current Disk Wiki File: {patch.rel_path}]\n{disk_text}"
                     )
                 except (PathTraversalError, FileNotFoundError) as exc:
                     warnings.append(f"Could not read existing file {patch.rel_path!r}: {exc}")
+
+        # Also load any existing file explicitly referenced in owner's cross-file instruction
+        lower_inst = clean_instruction.lower()
+        for rel in available_files:
+            if rel in loaded_disk_files:
+                continue
+            if rel.lower() in lower_inst and len(loaded_disk_files) < 8:
+                try:
+                    disk_text = self.wiki_reader.read_file(rel)
+                    read_files.append(rel)
+                    loaded_disk_files.add(rel)
+                    prompt_parts.append(f"## [Referenced Disk Wiki File: {rel}]\n{disk_text}")
+                except (PathTraversalError, FileNotFoundError):
+                    pass
 
         draft_lines: list[str] = [
             f"## [Original Draft Ticket {orig_ticket.approval_id}]",
@@ -532,8 +612,15 @@ class Distiller:
         )
 
         valid_log_ids = set(orig_payload.source_logs)
+        revised_targets = {op.rel_path.replace("\\", "/").strip() for op in revised_out.wiki_edits}
         verified_conflicts = [
-            c for c in revised_out.belief_conflicts if c.new_evidence_log_id in valid_log_ids
+            c
+            for c in revised_out.belief_conflicts
+            if c.new_evidence_log_id in valid_log_ids
+            and (
+                c.wiki_rel_path.replace("\\", "/").strip() in available_set
+                or c.wiki_rel_path.replace("\\", "/").strip() in revised_targets
+            )
         ]
 
         if not revised_out.wiki_edits:
@@ -554,19 +641,20 @@ class Distiller:
                 ),
             )
 
-        grouped_ops: dict[str, list[WikiEditOp]] = defaultdict(list)
+        grouped_ops: dict[str, list[tuple[str, WikiEditOp]]] = defaultdict(list)
         for op in revised_out.wiki_edits:
-            grouped_ops[ticket_group_key(op.rel_path)].append(op)
+            norm_rel, _ = safe_wiki_path(self.config.paths.wiki_dir, op.rel_path)
+            grouped_ops[ticket_group_key(norm_rel)].append((norm_rel, op))
 
-        # Compile ALL groups BEFORE superseding the original ticket so failures leave original safe
+        # Compile ALL groups BEFORE enqueuing or superseding so errors leave original untouched
         prepared: list[tuple[str, list[CompiledWikiPatch], list[BeliefConflict]]] = []
-        for group, group_ops in grouped_ops.items():
+        for group, group_entries in grouped_ops.items():
             denied_paths = [
-                op.rel_path
-                for op in group_ops
+                norm_rel
+                for norm_rel, _ in group_entries
                 if evaluate_policy(
                     "wiki_apply_patch",
-                    op.rel_path,
+                    norm_rel,
                     tainted=orig_ticket.tainted,
                     auto_allow_clean_inbox_write=self.config.gatekeeper.auto_allow_clean_inbox_write,
                 )
@@ -577,7 +665,9 @@ class Distiller:
                     f"Policy denied revised wiki_apply_patch for group {group!r}: {denied_paths}"
                 )
                 continue
-            compiled_patches = compile_ops(self.config.paths.wiki_dir, group_ops)
+            compiled_patches = compile_ops(
+                self.config.paths.wiki_dir, [op for _, op in group_entries]
+            )
             group_files = {p.rel_path for p in compiled_patches}
             group_conflicts = [
                 c
@@ -590,13 +680,8 @@ class Distiller:
         if not prepared:
             raise WikiPatchError("Revised draft produced no policy-permitted compilable patches.")
 
-        # Supersede original ticket and log owner revision feedback
-        self.approval_queue.reject(
-            approval_id,
-            reason=f"[Revised] {clean_instruction}",
-            now=now,
-        )
-
+        # Enqueue ALL replacement tickets FIRST so failures never destroy the original ticket,
+        # and so rejecting the original ticket preserves shared distill_candidate_ids.
         tickets_created: list[ApprovalTicket] = []
         for group, compiled_patches, group_conflicts in prepared:
             commit_msg = f"{revised_out.commit_message} [{group}]"[:160]
@@ -615,11 +700,20 @@ class Distiller:
             ticket = self.approval_queue.enqueue(
                 action_payload=action_payload,
                 preview=preview,
-                reason=f"Revised from {approval_id} for {group} ({len(compiled_patches)} file(s))",
+                reason=(
+                    f"Revised from {approval_id} for {group} ({len(compiled_patches)} file(s))"
+                )[:300],
                 tainted=orig_ticket.tainted,
                 now=now,
             )
             tickets_created.append(ticket)
+
+        # Now safely supersede original ticket and log owner revision feedback
+        self.approval_queue.reject(
+            approval_id,
+            reason=f"[Revised] {clean_instruction}",
+            now=now,
+        )
 
         return DistillResult(
             wiki_files_read=read_files,
