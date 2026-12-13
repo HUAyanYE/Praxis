@@ -65,6 +65,7 @@ class CompiledWikiPatch(BaseModel):
 
 ActionType = Literal[
     "wiki_apply_patch",
+    "skill_apply_patch",
     "jit_escalate",
     "host_cmd",
     "budget_extend",
@@ -141,6 +142,30 @@ class BudgetExtendActionPayload(BaseModel):
     new_hard_ceiling_usd: float | None = Field(default=None, gt=0)
 
 
+class CompiledSkillFileOp(BaseModel):
+    """Atomic declarative file operation inside ~/.praxis/skills/ or ~/.praxis/roles/."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    op: Literal["create", "modify", "archive", "restore"]
+    target_rel_path: str = Field(min_length=1, max_length=260)
+    base_sha256: str | None = None
+    new_content: str | None = None
+    unified_diff: str
+
+
+class SkillPatchActionPayload(BaseModel):
+    """Atomic multi-file skill evolution payload (SKILL.md + optional role binding)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action_type: Literal["skill_apply_patch"] = "skill_apply_patch"
+    skill_name: str = Field(min_length=1, max_length=64)
+    scope: str = Field(default="global", min_length=1, max_length=80)
+    ops: list[CompiledSkillFileOp] = Field(min_length=1, max_length=6)
+    evidence_ids: list[str] = Field(default_factory=list[str])
+
+
 class ExternalIOActionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -152,6 +177,7 @@ class ExternalIOActionPayload(BaseModel):
 
 ApprovalPayload = Annotated[
     WikiPatchActionPayload
+    | SkillPatchActionPayload
     | JitEscalateActionPayload
     | HostCmdActionPayload
     | BudgetExtendActionPayload

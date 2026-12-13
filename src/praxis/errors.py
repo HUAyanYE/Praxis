@@ -82,6 +82,14 @@ class WikiConcurrentEditError(WikiPatchError):
     """Raised when PersonalWiki file changed on disk since patch compilation (base_sha256)."""
 
 
+class SkillPatchError(PraxisError):
+    """Base error for Skill/Role declarative patch compilation or execution."""
+
+
+class SkillConcurrentEditError(SkillPatchError):
+    """Raised when a skill or role file changed on disk since patch compilation."""
+
+
 class SandboxError(PraxisError):
     """Base error for three-tier sandbox setup or execution."""
 

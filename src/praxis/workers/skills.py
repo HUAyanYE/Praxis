@@ -24,6 +24,10 @@ _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _SKIP_COPY_NAMES = frozenset({".git", "__pycache__", ".DS_Store", ".pytest_cache"})
 
 
+SkillProvenance = Literal["builtin", "user", "distilled"]
+SkillLifecycle = Literal["trial", "active"]
+
+
 @dataclass(frozen=True)
 class SkillSpec:
     name: str
@@ -34,6 +38,12 @@ class SkillSpec:
     contains_private_data: bool = False
     is_builtin: bool = False
     scope: str = "global"
+    provenance: SkillProvenance = "user"
+    status: SkillLifecycle = "active"
+    pinned: bool = False
+    locked: bool = False
+    workaround_for: str | None = None
+    evidence_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -102,6 +112,8 @@ BUILTIN_SKILL_TEMPLATES: dict[str, str] = {
     "clean-diff": """---
 name: clean-diff
 description: 最小化精确改动清单：先读上下文与测试、保持 diff 干净、改完必跑实证验证
+provenance: builtin
+scope: global
 contains_private_data: false
 ---
 # Clean Diff & Verification Checklist
@@ -115,6 +127,8 @@ contains_private_data: false
     "evidence-first-audit": """---
 name: evidence-first-audit
 description: 证据优先的代码审计 SOP：按严重度分级，逐条给出文件位置、触发路径与最小修复方案
+provenance: builtin
+scope: global
 contains_private_data: false
 ---
 # Evidence-First Audit SOP
@@ -240,6 +254,27 @@ def _build_skill_spec(
     contains_private = bool(meta.get("contains_private_data", False))
     scope_raw = meta.get("scope")
     scope = str(scope_raw).strip() if scope_raw is not None and str(scope_raw).strip() else "global"
+    prov_raw = str(meta.get("provenance") or "").strip().lower()
+    if prov_raw == "builtin":
+        provenance: SkillProvenance = "builtin"
+    elif prov_raw == "distilled":
+        provenance = "distilled"
+    elif prov_raw == "user":
+        provenance = "user"
+    else:
+        provenance = "builtin" if is_builtin else "user"
+    status_raw = str(meta.get("status") or "").strip().lower()
+    status: SkillLifecycle = "trial" if status_raw == "trial" else "active"
+    pinned = bool(meta.get("pinned", False))
+    locked = bool(meta.get("locked", False))
+    wf_raw = meta.get("workaround_for")
+    workaround_for = str(wf_raw).strip() if wf_raw is not None and str(wf_raw).strip() else None
+    ev_raw: object = meta.get("evidence_refs")
+    evidence_refs: tuple[str, ...] = (
+        tuple(str(x).strip() for x in cast(list[object], ev_raw) if str(x).strip())
+        if isinstance(ev_raw, list)
+        else ()
+    )
     return SkillSpec(
         name=name,
         description=description,
@@ -249,6 +284,12 @@ def _build_skill_spec(
         contains_private_data=contains_private,
         is_builtin=is_builtin,
         scope=scope,
+        provenance=provenance,
+        status=status,
+        pinned=pinned,
+        locked=locked,
+        workaround_for=workaround_for,
+        evidence_refs=evidence_refs,
     )
 
 
@@ -327,14 +368,41 @@ def list_available_roles(roles_dir: Path) -> list[RoleSpec]:
 
 
 def list_available_skills(skills_dir: Path) -> list[SkillSpec]:
-    """List all user-defined and built-in skills (user dirs override built-ins)."""
+    """List all active user-defined and built-in skills (ignoring .archive/.snapshots)."""
     names: set[str] = set(BUILTIN_SKILL_TEMPLATES.keys())
     skills_root = skills_dir.expanduser().resolve()
     if skills_root.is_dir():
         for entry in skills_root.iterdir():
-            if entry.is_dir() and (entry / "SKILL.md").is_file():
+            if (
+                not entry.name.startswith(".")
+                and entry.is_dir()
+                and (entry / "SKILL.md").is_file()
+            ):
                 names.add(entry.name.lower())
     return [load_skill_spec(skills_root, name) for name in sorted(names)]
+
+
+def list_archived_skills(skills_dir: Path) -> list[SkillSpec]:
+    """List soft-archived skills stored under ~/.praxis/skills/.archive/."""
+    archive_root = skills_dir.expanduser().resolve() / ".archive"
+    if not archive_root.is_dir():
+        return []
+    specs: list[SkillSpec] = []
+    for entry in sorted(archive_root.iterdir()):
+        skill_md = entry / "SKILL.md"
+        if not entry.name.startswith(".") and entry.is_dir() and skill_md.is_file():
+            try:
+                specs.append(
+                    _build_skill_spec(
+                        _normalize_skill_name(entry.name),
+                        skill_md.read_text(encoding="utf-8-sig"),
+                        source_dir=entry,
+                        is_builtin=False,
+                    )
+                )
+            except WorkerConfigError:
+                continue
+    return specs
 
 
 def resolve_worker_role_and_skills(

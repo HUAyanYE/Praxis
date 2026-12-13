@@ -271,23 +271,30 @@ class DispatchPlan(BaseModel):
 name: windows-wsl-interop
 description: Windows 与 WSL 跨界调用 CLI 的路径、引号与编码避坑清单
 provenance: distilled          # builtin | user | distilled（缺省按 user，Curator 绝不碰 builtin/user）
+status: trial                  # trial | active（Tier 1 局部自治默认 trial，试跑验证后经审批晋升 active）
 scope: space:praxis            # global | space:<name>（默认 global）
 contains_private_data: false
-pinned: false                  # true 时永不因闲置触发归档提案
-locked: false                  # true 时禁止 AI 提出任何修订/合并/归档提案
+pinned: false                  # true 时永不因闲置触发归档
+locked: false                  # true 时禁止 AI 提出或执行任何修订/合并/归档
 workaround_for: null           # 可选：标记旧模型补丁标签，供 Eval 消融淘汰
 evidence_refs:
   - 01M99...
 ---
 ```
 
-### 4.2 吸收 Hermes Curator 的 4 大精华 + Praxis 事前审批门
+### 4.2 三层治理边界（高可信自治 vs 必须人拍板）+ Hermes Curator 精华
 
-1. **来源主权保护（Provenance）**：离线 Curator 只对 `provenance: distilled` 发起修订/合并/归档提案，`builtin` 与 `user` 手写技能受主权保护；
-2. **保护锁（`pin` / `lock`）**：`praxis skill pin/unpin <name>`、`praxis skill lock/unlock <name>`；
-3. **软归档永不自动删（`.archive/`）**：闲置超 `archive_after_days`（默认 30 天）或 Eval 证明负向收益的 `distilled` 技能，审批通过后移入 `~/.praxis/skills/.archive/<name>/`，随时可 `praxis skill restore <name>` 还原；
-4. **审计账本与一键回滚（Ledger + Snapshot）**：每次落盘前自动保存快照至 `~/.praxis/skills/.snapshots/<ulid>/` 并追加 `~/.praxis/skills/ledger.jsonl`，支持 `praxis skill ledger` 与 `praxis skill rollback <entry_id>` 整体回滚；
-5. **严禁自生成可执行脚本**：任何试图在自学习提案中创建 `.py`/`.sh`/`.ps1`/`scripts/*` 的操作全部硬拦截。
+不假定用户脑中时刻掌握全套 Skill，按**信任源、影响半径、主权归属与变更性质**切分三层：
+
+- **Tier 0（物理硬禁止）**：严禁自生成任何可执行脚本（`.py`/`.sh`/`.ps1`/`scripts/*`）或非 `.md` 文件；严禁修改/归档 `builtin`、`user` 或 `locked: true` 技能；永不自动真删除（仅软归档至 `.archive/`）。
+- **Tier 1（高可信自治落地 + 快照账本 + 事后简报 + 一键回滚，无需事前审批）**：
+  - 必须同时满足：`tainted == false`（零外部不可信输入）、仅限 `provenance: distilled` 且未 `locked`、不碰 `roles/*.md` 与 `global`、不降低 `contains_private_data`、无规则冲突；
+  - 包含两类动作：
+    1. **确定性软退场（0 LLM）**：未绑定全局 Role 的 `distilled` 技能闲置超 `archive_after_days`（且非 `pinned`）或遥测 ≥ 3 次且失败/熔断率 ≥ 60%，直接拍快照移入 `~/.praxis/skills/.archive/<name>/` 并事后简报；
+    2. **洁净局部试用沉淀（Option A）**：洁净会话 `/learn` 或离线 Curator（≥ 2 信号且 ≥ 1 `owner` 信号）产出的 `scope: space:<name>` 技能，在单空间 `trial` 上限（默认 3 个）内直接以 `status: trial` 落盘，启动横幅与 `distill` 简报明确播报并附一键回滚 ID。
+- **Tier 2（必须用户拍板，否则绝不落地 → `ApprovalQueue` + `/revise`）**：
+  - 任一条件触发即强制拦截审批：携带污点（`tainted == true`，如来自外部 Worker/公网）、涉及 `scope: global` 或修改 `roles/*.md`（含解绑已绑定 Role 的退场技能）、`trial → active` 实战达标晋升（遥测 ≥ 3 次且成功率 ≥ 80%）、隐私标记降级（`true → false`）、存在规则冲突、或超出单空间 `trial` 上限。
+- **保护锁与一键回滚**：`praxis skill pin/unpin <name>`、`praxis skill lock/unlock <name>`、`praxis skill restore <name>`、`praxis skill ledger` 与 `praxis skill rollback <entry_id>`（所有 Tier 1 与 Tier 2 变更落盘前均自动保存快照至 `~/.praxis/skills/.snapshots/<ulid>/` 并记入 `ledger.jsonl`）。
 
 ### 4.3 原子多文件 `skill_apply_patch`（复用 `ApprovalQueue` + `/revise`）
 

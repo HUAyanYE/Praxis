@@ -21,6 +21,7 @@ from praxis.schemas.approval import (
     ActionType,
     ApprovalPayload,
     ApprovalTicket,
+    SkillPatchActionPayload,
     WikiPatchActionPayload,
     compute_ticket_hash,
 )
@@ -382,6 +383,10 @@ class ApprovalQueue:
                 if isinstance(ticket.action_payload, WikiPatchActionPayload):
                     paths = ", ".join(p.rel_path for p in ticket.action_payload.patches[:5])
                     target_ctx = f" [{paths}]"
+                elif isinstance(ticket.action_payload, SkillPatchActionPayload):
+                    target_ctx = (
+                        f" [{ticket.action_payload.skill_name} ({ticket.action_payload.scope})]"
+                    )
                 note_text = (
                     f"[Approval Rejected {approval_id}] ({ticket.action_type}{target_ctx}) "
                     f"{clean_reason}"

@@ -19,13 +19,15 @@ from praxis.config import PraxisConfig
 from praxis.errors import PathTraversalError, PraxisError, SensitiveDataBlockedError
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext
+from praxis.gatekeeper.skill_patcher import list_recent_auto_evolutions
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_main_epoch_prefix
 from praxis.memory.distiller import Distiller, DistillResult
 from praxis.memory.projector import Projector
+from praxis.memory.skill_curator import SkillCurator
 from praxis.schemas.approval import ApprovalTicket
 from praxis.schemas.backend_manifest import DispatchPlan
-from praxis.schemas.log import EpochDigestPayload, LogEvent, TrustLevel
+from praxis.schemas.log import ULID_RE, EpochDigestPayload, LogEvent, TrustLevel
 from praxis.schemas.worker import SizeTier, WorkerBudget, WorkerInvocation
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
@@ -236,6 +238,7 @@ class ChatEngine:
         projector: Projector,
         approval_queue: ApprovalQueue | None = None,
         distiller: Distiller | None = None,
+        skill_curator: SkillCurator | None = None,
         worker_runner: WorkerRunner | None = None,
         host_sandbox: HostGatedSandbox | None = None,
         now_fn: Callable[[], datetime] | None = None,
@@ -249,6 +252,7 @@ class ChatEngine:
         self.projector = projector
         self.approval_queue = approval_queue
         self.distiller = distiller
+        self.skill_curator = skill_curator
         self.worker_runner = worker_runner
         self.host_sandbox = host_sandbox
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
@@ -615,6 +619,10 @@ class ChatEngine:
         self._append_draft_turn(text, fallback)
         return fallback
 
+    def render_epoch_transcript(self, now: datetime) -> str:
+        """Render current uncommitted Epoch turns as Markdown (for /learn or flush)."""
+        return self._render_transcript_md(now)
+
     def _render_transcript_md(self, now: datetime) -> str:
         lines = [f"# Praxis Transcript ({now.isoformat(timespec='seconds')})", ""]
         start_idx = max(1, self._epoch_new_turn_start_idx)
@@ -874,13 +882,14 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
     console.print(
         Panel.fit(
             "Praxis 主交互流（审批门 + 双态 Worker + 隔离联网）已就绪\n"
-            "记忆: [bold]/status[/bold] | [bold]/distill[/bold] | [bold]/rebuild-l1[/bold] | "
-            "[bold]/flush[/bold]\n"
+            "记忆: [bold]/status[/bold] | [bold]/distill[/bold] | [bold]/learn [id][/bold] | "
+            "[bold]/rebuild-l1[/bold] | [bold]/flush[/bold]\n"
             "审批: [bold]/approvals[/bold] | [bold]/revise <id> <批注>[/bold] | "
             "[bold]/approve <id>[/bold] | [bold]/reject <id>[/bold]\n"
-            "执行: [bold]/web <query>[/bold] | [bold]/red-team <目标>[/bold] | "
-            "[bold]/roles[/bold] | [bold]/skills[/bold] | "
-            "[bold]/attach <backend> <repo>[/bold] | [bold]/run[/bold] | "
+            "执行: [bold]/dispatch <任务>[/bold] | [bold]/web <query>[/bold] | "
+            "[bold]/red-team <目标>[/bold] | [bold]/roles[/bold] | [bold]/skills[/bold] | "
+            "[bold]/backends[/bold] | [bold]/spaces[/bold] | [bold]/worktrees[/bold] | "
+            "[bold]/diff[/bold] | [bold]/followup[/bold] | [bold]/merge[/bold] | "
             "[bold]/resume <task>[/bold] | [bold]/host <script>[/bold] | [bold]/exit[/bold]"
             f"{pending_line}",
             title="Praxis",
@@ -888,12 +897,28 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
     )
     if pending:
         print_approvals_table(console, pending, now=engine.now(), title="Pending Approvals")
+    if engine.skill_curator is not None:
+        recent_auto = list_recent_auto_evolutions(
+            engine.skill_curator.skills_dir,
+            now=engine.now(),
+            days=7,
+            limit=5,
+        )
+        if recent_auto:
+            console.print("[bold cyan]近期自治技能演进（无需审批，随时可一键回滚）:[/bold cyan]")
+            for entry in recent_auto:
+                console.print(
+                    f"  - [green][auto {entry.action}][/green] {entry.skill_name} "
+                    f"({entry.note}) [dim]回滚: praxis skill rollback {entry.entry_id}[/dim]"
+                )
 
 
 KNOWN_SLASH_COMMANDS_HINT = (
-    "/status, /distill [days], /rebuild-l1 [days] [apply], "
+    "/status, /distill [days], /learn [task_id] [hint], /rebuild-l1 [days] [apply], "
     "/approvals [id], /revise <id> <instruction>, /approve <id>, /reject <id> [reason], "
-    "/roles, /skills, /web <query>, /red-team <target>, "
+    "/roles, /skills, /backends, /spaces, /dispatch <spec>, "
+    "/worktrees, /diff <id>, /followup <id> <spec>, /merge <id>, "
+    "/web <query>, /red-team <target>, "
     "/run <backend> <repo> [--role R] [--skill S] <spec>, "
     "/attach <backend> <repo> [--role R] [--skill S] [spec], /resume <task_id>, "
     "/host <script> [k=v ...], /flush, /help, /exit"
@@ -947,6 +972,7 @@ async def handle_chat_worker_command(
     worker_cmds = frozenset(
         {
             "/rebuild-l1",
+            "/learn",
             "/roles",
             "/skills",
             "/backends",
@@ -1001,6 +1027,60 @@ async def handle_chat_worker_command(
             console.print(f"  [{d.change.upper()}] {d.slot}.{d.item_id}: {d.detail}")
         if not apply_flag and res.diffs:
             console.print("[dim]预览模式未写盘；确认无误请执行 `/rebuild-l1 apply`。[/dim]")
+        return True
+
+    if cmd == "/learn":
+        if engine.skill_curator is None:
+            console.print("[yellow]当前会话未挂载 SkillCurator。[/yellow]")
+            return True
+        tid: str | None = None
+        hint_text: str | None = None
+        if arg_rest:
+            parts = arg_rest.split(maxsplit=1)
+            if ULID_RE.match(parts[0]):
+                tid = parts[0]
+                hint_text = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+            else:
+                hint_text = arg_rest
+        transcript_md = (
+            engine.render_epoch_transcript(now)
+            if tid is None and engine.user_turns_in_epoch > 0
+            else None
+        )
+        status = Status("[dim]正在提炼分域 Skill 并按三层策略分流...[/dim]", console=console)
+        status.start()
+        try:
+            learn_res = await engine.skill_curator.learn(
+                now=now,
+                task_id=tid,
+                hint=hint_text,
+                transcript_text=transcript_md,
+                caller_tainted=engine.taint.tainted,
+            )
+        except Exception as exc:
+            console.print(f"[red]Skill 提炼失败 ({type(exc).__name__}): {exc}[/red]")
+            return True
+        finally:
+            status.stop()
+        if learn_res.outcome == "skipped":
+            console.print(f"[dim]{learn_res.summary or '未提炼出值得沉淀的新 Skill。'}[/dim]")
+            return True
+        if learn_res.outcome == "auto_applied" and learn_res.ledger_entry is not None:
+            console.print(
+                f"[green]已自治落盘（Tier 1 局部试用态）:[/green] "
+                f"{learn_res.skill_name} ({learn_res.scope})\n"
+                f"[dim]{learn_res.summary}[/dim]"
+            )
+            return True
+        assert learn_res.ticket is not None
+        console.print(
+            f"[yellow]已入队 Tier-2 Skill 审批票据:[/yellow] {learn_res.ticket.approval_id}"
+        )
+        print_ticket_detail(console, learn_res.ticket)
+        console.print(
+            f"[dim]执行 `/revise {learn_res.ticket.approval_id} <批注>` 修订，或 "
+            f"`/approve {learn_res.ticket.approval_id}` 放行落盘。[/dim]"
+        )
         return True
 
     if cmd == "/host":
@@ -1087,10 +1167,21 @@ async def handle_chat_worker_command(
             skills = list_available_skills(runner.skills_dir)
             table = Table(title="Unified Worker Skills")
             table.add_column("Skill", style="bold cyan")
-            table.add_column("Private", style="yellow")
+            table.add_column("Scope", style="green")
+            table.add_column("Prov", style="dim")
+            table.add_column("Flags", style="yellow")
             table.add_column("Description")
             for s in skills:
-                table.add_row(s.name, "yes" if s.contains_private_data else "no", s.description)
+                flags: list[str] = []
+                if s.status == "trial":
+                    flags.append("trial")
+                if s.pinned:
+                    flags.append("pin")
+                if s.locked:
+                    flags.append("lock")
+                if s.contains_private_data:
+                    flags.append("priv")
+                table.add_row(s.name, s.scope, s.provenance, ",".join(flags) or "-", s.description)
             console.print(table)
             return True
 
@@ -1500,10 +1591,6 @@ async def handle_chat_distill_command(
     if cmd not in ("/distill", "/revise"):
         return False
 
-    if engine.distiller is None:
-        console.print("[yellow]当前会话未挂载蒸馏引擎。[/yellow]")
-        return True
-
     if cmd == "/revise":
         parts = arg_rest.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
@@ -1511,6 +1598,48 @@ async def handle_chat_distill_command(
             return True
         target_id, instruction = parts[0], parts[1].strip()
         now = engine.now()
+        target_action_type: str | None = None
+        if engine.approval_queue is not None:
+            try:
+                target_action_type = engine.approval_queue.get(target_id).action_type
+            except Exception:
+                target_action_type = None
+
+        if target_action_type == "skill_apply_patch":
+            if engine.skill_curator is None:
+                console.print("[yellow]当前会话未挂载 SkillCurator，无法修订技能票据。[/yellow]")
+                return True
+            status = Status(
+                "[dim]正在按你的批注修订 Skill 草稿并重算 Diff...[/dim]",
+                console=console,
+            )
+            status.start()
+            try:
+                new_ticket = await engine.skill_curator.revise_ticket(
+                    target_id,
+                    instruction=instruction,
+                    now=now,
+                )
+            except Exception as exc:
+                console.print(f"[red]修订失败 ({type(exc).__name__}): {exc}[/red]")
+                return True
+            finally:
+                status.stop()
+            if new_ticket is None:
+                console.print(
+                    f"[yellow]已按批注放弃该 Skill 草稿[/yellow]（旧票据 {target_id} 已作废）"
+                )
+                return True
+            console.print(
+                f"[green]已按批注修订 Skill 草稿[/green]（旧票据 {target_id} 已作废并留档）"
+            )
+            print_ticket_detail(console, new_ticket)
+            return True
+
+        if engine.distiller is None:
+            console.print("[yellow]当前会话未挂载蒸馏引擎。[/yellow]")
+            return True
+
         status = Status("[dim]正在按你的批注修订草稿并重算 Diff...[/dim]", console=console)
         status.start()
         try:
@@ -1528,6 +1657,10 @@ async def handle_chat_distill_command(
         print_distill_result(console, res, now=now)
         for new_ticket in res.tickets_created:
             print_ticket_detail(console, new_ticket)
+        return True
+
+    if engine.distiller is None:
+        console.print("[yellow]当前会话未挂载蒸馏引擎。[/yellow]")
         return True
 
     days: int | None = None
@@ -1582,6 +1715,28 @@ async def handle_chat_distill_command(
                         f"  - [cost] {e.task_id} [{e.backend}/{e.est_tier}] "
                         f"\\${e.cost_usd:.4f} ({e.active_sec:.1f}s)"
                     )
+    if engine.skill_curator is not None:
+        lookback = days if days is not None else engine.config.distiller.lookback_days
+        try:
+            curate_res = await engine.skill_curator.curate(
+                now=now,
+                days=lookback,
+                run_emergence_llm=True,
+            )
+            for entry in [*curate_res.auto_archived, *curate_res.auto_learned]:
+                console.print(
+                    f"[green][自治维护 {entry.action}][/green] {entry.skill_name} "
+                    f"({entry.note}) [dim]回滚: praxis skill rollback {entry.entry_id}[/dim]"
+                )
+            if curate_res.tickets_created:
+                print_approvals_table(
+                    console,
+                    curate_res.tickets_created,
+                    now=now,
+                    title="Skill Curator Tier-2 Proposals",
+                )
+        except Exception as exc:
+            console.print(f"[yellow]Skill Curator 跳过: {exc}[/yellow]")
     return True
 
 

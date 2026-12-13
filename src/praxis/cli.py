@@ -49,16 +49,25 @@ from praxis.errors import (
 from praxis.gatekeeper.approvals import ActionExecutor, ApprovalQueue, RejectHook
 from praxis.gatekeeper.leases import CapabilityLeaseStore
 from praxis.gatekeeper.policy import TaintContext
+from praxis.gatekeeper.skill_patcher import (
+    apply_skill_patch,
+    list_skill_ledger,
+    restore_archived_skill,
+    rollback_skill_entry,
+    set_skill_flags,
+)
 from praxis.gatekeeper.wiki_patcher import apply_patch_payload
 from praxis.llm.client import LLMClient
 from praxis.memory.distiller import Distiller
 from praxis.memory.projector import Projector
+from praxis.memory.skill_curator import SkillCurator
 from praxis.schemas.approval import (
     ActionType,
     ApprovalTicket,
     BudgetExtendActionPayload,
     HostCmdActionPayload,
     JitEscalateActionPayload,
+    SkillPatchActionPayload,
     WikiPatchActionPayload,
 )
 from praxis.schemas.log import HumanNotePayload, LogEvent, TrustLevel, extract_searchable_text
@@ -75,6 +84,7 @@ from praxis.workers.registry import BackendRegistry
 from praxis.workers.runner import WorkerRunner
 from praxis.workers.sandbox import HostGatedSandbox, clean_worktrees, execute_host_cmd_payload
 from praxis.workers.skills import (
+    list_archived_skills,
     list_available_roles,
     list_available_skills,
     seed_builtin_roles_and_skills,
@@ -95,9 +105,11 @@ app = typer.Typer(
 index_app = typer.Typer(help="Manage disposable derived SQLite FTS5 index.")
 worktree_app = typer.Typer(help="Manage isolated Praxis worker git worktrees.")
 backend_app = typer.Typer(help="Manage registered external worker backends and manifests.")
+skill_app = typer.Typer(help="Manage scoped Skills, Curator evolution, pin/lock, and rollback.")
 app.add_typer(index_app, name="index")
 app.add_typer(worktree_app, name="worktree")
 app.add_typer(backend_app, name="backend")
+app.add_typer(skill_app, name="skill")
 
 console = Console()
 
@@ -144,6 +156,17 @@ def _build_approval_queue(
         if not isinstance(payload, WikiPatchActionPayload):
             raise TypeError(f"Expected WikiPatchActionPayload, got {type(payload).__name__}")
         return apply_patch_payload(cfg.paths.wiki_dir, payload)
+
+    def _exec_skill_patch(ticket: ApprovalTicket) -> str:
+        payload = ticket.action_payload
+        if not isinstance(payload, SkillPatchActionPayload):
+            raise TypeError(f"Expected SkillPatchActionPayload, got {type(payload).__name__}")
+        return apply_skill_patch(
+            home,
+            payload,
+            now=datetime.now(tz),
+            approval_id=ticket.approval_id,
+        )
 
     def _exec_host_cmd(ticket: ApprovalTicket) -> str:
         payload = ticket.action_payload
@@ -193,6 +216,7 @@ def _build_approval_queue(
 
     executors: dict[ActionType, ActionExecutor] = {
         "wiki_apply_patch": _exec_wiki_patch,
+        "skill_apply_patch": _exec_skill_patch,
         "host_cmd": _exec_host_cmd,
         "budget_extend": _exec_budget_extend,
         "jit_escalate": _exec_jit_escalate,
@@ -230,6 +254,14 @@ def main(ctx: typer.Context) -> None:
             approval_queue=approval_queue,
             llm_client=llm,
         )
+        skill_curator = SkillCurator(
+            config=cfg,
+            home=home,
+            log_store=log_store,
+            telemetry_store=TelemetryStore(telemetry_runs_path_for(home)),
+            approval_queue=approval_queue,
+            llm_client=llm,
+        )
         host_sandbox = HostGatedSandbox(
             host_scripts_path=host_scripts_path_for(home),
             approval_queue=approval_queue,
@@ -254,6 +286,7 @@ def main(ctx: typer.Context) -> None:
             projector=projector,
             approval_queue=approval_queue,
             distiller=distiller,
+            skill_curator=skill_curator,
             worker_runner=worker_runner,
             host_sandbox=host_sandbox,
         )
@@ -605,6 +638,33 @@ def distill(
                         f"  [bold yellow]New high-risk/unknown skills:[/bold yellow] "
                         f"{', '.join(vr.new_high_risk_skills)} (default denied by policy)"
                     )
+
+        # Hermes Curator offline skill retirement + guarded >=2-signal emergence
+        curator = SkillCurator(
+            config=cfg,
+            home=home,
+            log_store=log_store,
+            telemetry_store=telemetry_store,
+            approval_queue=approval_queue,
+            llm_client=llm,
+        )
+        curate_res = asyncio.run(
+            curator.curate(now=now, days=lookback, run_emergence_llm=True)
+        )
+        for entry in [*curate_res.auto_archived, *curate_res.auto_learned]:
+            console.print(
+                f"[green][Auto Skill {entry.action}][/green] {entry.skill_name} "
+                f"({entry.note}) [dim]rollback: praxis skill rollback {entry.entry_id}[/dim]"
+            )
+        if curate_res.tickets_created:
+            print_approvals_table(
+                console,
+                curate_res.tickets_created,
+                now=now,
+                title="Enqueued Skill Curator Tier-2 Proposals",
+            )
+        for warn in curate_res.warnings:
+            console.print(f"[yellow]Curator warning:[/yellow] {warn}")
     except Exception as exc:
         _handle_error(exc)
 
@@ -638,15 +698,39 @@ def approvals(
 
 @app.command()
 def revise(
-    approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending wiki patch ticket")],
+    approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending wiki/skill ticket")],
     instruction: Annotated[str, typer.Argument(help="Owner revision instruction for the Agent")],
 ) -> None:
-    """Ask the Agent to revise a pending distill draft per your instruction and emit a new diff."""
+    """Ask the Agent to revise a pending wiki or skill draft per your instruction."""
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
         llm = LLMClient(cfg.llm.default)
         queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        target_ticket = queue.get(approval_id)
+        if target_ticket.action_type == "skill_apply_patch":
+            curator = SkillCurator(
+                config=cfg,
+                home=home,
+                log_store=log_store,
+                telemetry_store=TelemetryStore(telemetry_runs_path_for(home)),
+                approval_queue=queue,
+                llm_client=llm,
+            )
+            new_ticket = asyncio.run(
+                curator.revise_ticket(approval_id, instruction=instruction, now=now)
+            )
+            if new_ticket is None:
+                console.print(
+                    f"[yellow]Dropped skill draft[/yellow] (old ticket {approval_id} superseded)"
+                )
+                return
+            console.print(
+                f"[green]Revised skill draft[/green] (old ticket {approval_id} superseded)"
+            )
+            print_ticket_detail(console, new_ticket)
+            return
+
         distiller = Distiller(
             config=cfg,
             log_store=log_store,
@@ -1411,17 +1495,294 @@ def list_skills() -> None:
         skills = list_available_skills(skills_dir_for(home))
         table = Table(title="Unified Worker Skills")
         table.add_column("Skill", style="bold cyan")
-        table.add_column("Private", style="yellow")
+        table.add_column("Scope", style="green")
+        table.add_column("Provenance", style="dim")
+        table.add_column("Flags", style="yellow")
         table.add_column("Source", style="dim")
         table.add_column("Description")
         for s in skills:
+            flags: list[str] = []
+            if s.status == "trial":
+                flags.append("trial")
+            if s.pinned:
+                flags.append("pin")
+            if s.locked:
+                flags.append("lock")
+            if s.contains_private_data:
+                flags.append("priv")
             source = "built-in" if s.is_builtin else str(s.source_dir)
             table.add_row(
                 s.name,
-                "yes" if s.contains_private_data else "no",
+                s.scope,
+                s.provenance,
+                ",".join(flags) or "-",
                 source,
                 s.description,
             )
         console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("list")
+def skill_list(
+    show_all: Annotated[
+        bool,
+        typer.Option("--all", help="Also show soft-archived skills under .archive/"),
+    ] = False,
+) -> None:
+    """List active (and optionally soft-archived) Praxis skills with scope/provenance/flags."""
+    try:
+        home = resolve_praxis_home()
+        sdir = skills_dir_for(home)
+        active = list_available_skills(sdir)
+        table = Table(title="Active Praxis Skills")
+        table.add_column("Skill", style="bold cyan")
+        table.add_column("Scope", style="green")
+        table.add_column("Provenance", style="dim")
+        table.add_column("Flags", style="yellow")
+        table.add_column("Description")
+        for s in active:
+            flags: list[str] = []
+            if s.status == "trial":
+                flags.append("trial")
+            if s.pinned:
+                flags.append("pin")
+            if s.locked:
+                flags.append("lock")
+            if s.contains_private_data:
+                flags.append("priv")
+            table.add_row(s.name, s.scope, s.provenance, ",".join(flags) or "-", s.description)
+        console.print(table)
+
+        if show_all:
+            archived = list_archived_skills(sdir)
+            if archived:
+                arch_table = Table(title="Soft-Archived Skills (.archive/)")
+                arch_table.add_column("Skill", style="dim cyan")
+                arch_table.add_column("Scope")
+                arch_table.add_column("Provenance")
+                arch_table.add_column("Description")
+                for s in archived:
+                    arch_table.add_row(s.name, s.scope, s.provenance, s.description)
+                console.print(arch_table)
+            else:
+                console.print("[dim]No soft-archived skills.[/dim]")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("learn")
+def skill_learn(
+    task_id: Annotated[
+        str | None,
+        typer.Argument(help="Optional 26-char worker task_id ULID to extract evidence from"),
+    ] = None,
+    hint: Annotated[
+        str | None,
+        typer.Option("--hint", help="Optional owner guidance or rule summary"),
+    ] = None,
+) -> None:
+    """Synthesize a declarative scoped Skill proposal into ApprovalQueue."""
+    try:
+        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        llm = LLMClient(cfg.llm.default)
+        queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        curator = SkillCurator(
+            config=cfg,
+            home=home,
+            log_store=log_store,
+            telemetry_store=TelemetryStore(telemetry_runs_path_for(home)),
+            approval_queue=queue,
+            llm_client=llm,
+        )
+        learn_res = asyncio.run(curator.learn(now=now, task_id=task_id, hint=hint))
+        if learn_res.outcome == "skipped":
+            console.print(f"[dim]{learn_res.summary or 'No reusable skill generated.'}[/dim]")
+            return
+        if learn_res.outcome == "auto_applied" and learn_res.ledger_entry is not None:
+            console.print(
+                f"[green]Auto-applied Tier-1 trial skill:[/green] "
+                f"{learn_res.skill_name} ({learn_res.scope})\n"
+                f"[dim]{learn_res.summary}[/dim]"
+            )
+            return
+        assert learn_res.ticket is not None
+        console.print(
+            f"[yellow]Enqueued Tier-2 skill_apply_patch:[/yellow] {learn_res.ticket.approval_id}"
+        )
+        print_ticket_detail(console, learn_res.ticket)
+        console.print(
+            f"[dim]Run `praxis revise {learn_res.ticket.approval_id} \"<note>\"` or "
+            f"`praxis approve {learn_res.ticket.approval_id}`.[/dim]"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("curate")
+def skill_curate(
+    days: Annotated[int, typer.Option("--days", min=1, help="Signal lookback window")] = 30,
+    archive_after_days: Annotated[
+        int,
+        typer.Option("--archive-after-days", min=1, help="Idle days before distilled soft-archive"),
+    ] = 30,
+    no_llm: Annotated[
+        bool,
+        typer.Option("--no-llm", help="Run deterministic soft-archive scan only (0 LLM calls)"),
+    ] = False,
+) -> None:
+    """Run offline Hermes Curator pass (soft-archive idle/failing distilled skills + emergence)."""
+    try:
+        home, cfg, log_store, index_db, _, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        llm = LLMClient(cfg.llm.default)
+        queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        curator = SkillCurator(
+            config=cfg,
+            home=home,
+            log_store=log_store,
+            telemetry_store=TelemetryStore(telemetry_runs_path_for(home)),
+            approval_queue=queue,
+            llm_client=llm,
+        )
+        res = asyncio.run(
+            curator.curate(
+                now=now,
+                days=days,
+                archive_after_days=archive_after_days,
+                run_emergence_llm=not no_llm,
+            )
+        )
+        console.print(f"[cyan]{res.summary}[/cyan]")
+        for entry in [*res.auto_archived, *res.auto_learned]:
+            console.print(
+                f"[green][Auto {entry.action}][/green] {entry.skill_name} ({entry.note}) "
+                f"[dim]rollback: praxis skill rollback {entry.entry_id}[/dim]"
+            )
+        if res.tickets_created:
+            print_approvals_table(
+                console,
+                res.tickets_created,
+                now=now,
+                title="Enqueued Skill Curator Tier-2 Proposals",
+            )
+        for warn in res.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {warn}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("pin")
+def skill_pin(
+    name: Annotated[str, typer.Argument(help="Skill name to protect from idle archiving")],
+) -> None:
+    """Pin a skill so Curator never proposes idle archiving."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        spec = set_skill_flags(home, name, pinned=True, now=datetime.now(cfg.timezone.zoneinfo()))
+        console.print(f"[green]Pinned skill:[/green] {spec.name} (pinned={spec.pinned})")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("unpin")
+def skill_unpin(
+    name: Annotated[str, typer.Argument(help="Skill name to unpin")],
+) -> None:
+    """Remove idle-archive pin from a skill."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        spec = set_skill_flags(home, name, pinned=False, now=datetime.now(cfg.timezone.zoneinfo()))
+        console.print(f"[green]Unpinned skill:[/green] {spec.name} (pinned={spec.pinned})")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("lock")
+def skill_lock(
+    name: Annotated[str, typer.Argument(help="Skill name to lock against all AI proposals")],
+) -> None:
+    """Lock a skill so AI/Curator cannot propose any edit, merge, or archive."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        spec = set_skill_flags(home, name, locked=True, now=datetime.now(cfg.timezone.zoneinfo()))
+        console.print(f"[green]Locked skill:[/green] {spec.name} (locked={spec.locked})")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("unlock")
+def skill_unlock(
+    name: Annotated[str, typer.Argument(help="Skill name to unlock")],
+) -> None:
+    """Unlock a previously locked skill."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        spec = set_skill_flags(home, name, locked=False, now=datetime.now(cfg.timezone.zoneinfo()))
+        console.print(f"[green]Unlocked skill:[/green] {spec.name} (locked={spec.locked})")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("restore")
+def skill_restore(
+    name: Annotated[str, typer.Argument(help="Soft-archived skill name to restore")],
+) -> None:
+    """Restore a soft-archived skill from ~/.praxis/skills/.archive/<name>/."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        spec = restore_archived_skill(home, name, now=datetime.now(cfg.timezone.zoneinfo()))
+        console.print(f"[green]Restored skill:[/green] {spec.name} (scope={spec.scope})")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("ledger")
+def skill_ledger(
+    limit: Annotated[int, typer.Option("--limit", min=1, max=200)] = 20,
+) -> None:
+    """Display recent Skill evolution and rollback audit ledger entries."""
+    try:
+        home = resolve_praxis_home()
+        entries = list_skill_ledger(skills_dir_for(home), limit=limit)
+        if not entries:
+            console.print("[dim]Skill ledger is empty.[/dim]")
+            return
+        table = Table(title="Skill Audit Ledger (Newest First)")
+        table.add_column("Entry ID", style="cyan", no_wrap=True)
+        table.add_column("Time", no_wrap=True)
+        table.add_column("Action", style="yellow", no_wrap=True)
+        table.add_column("Skill", style="bold")
+        table.add_column("Affected Paths")
+        table.add_column("Note")
+        for e in entries:
+            action_label = f"{e.action} [auto]" if e.auto_applied else e.action
+            table.add_row(
+                e.entry_id,
+                e.ts.isoformat(timespec="seconds"),
+                action_label,
+                e.skill_name,
+                ", ".join(e.affected_paths),
+                e.note,
+            )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@skill_app.command("rollback")
+def skill_rollback(
+    entry_id: Annotated[str, typer.Argument(help="26-char ULID of ledger entry to roll back")],
+) -> None:
+    """Roll back filesystem state to the pre-change snapshot of a ledger entry."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        rb = rollback_skill_entry(home, entry_id, now=datetime.now(cfg.timezone.zoneinfo()))
+        console.print(
+            f"[green]Rolled back {entry_id}[/green] -> new ledger={rb.entry_id} "
+            f"(restored: {', '.join(rb.affected_paths)})"
+        )
     except Exception as exc:
         _handle_error(exc)
