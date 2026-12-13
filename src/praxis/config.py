@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -162,9 +163,12 @@ class EnvPassthroughConfig(BaseModel):
 class ExternalBackendConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    adapter: Literal["generic", "mimocode"] = "generic"
     executable: str = Field(min_length=1)
     detached_args: list[str] = Field(default_factory=list[str])
     interactive_args: list[str] = Field(default_factory=list[str])
+    version_args: list[str] = Field(default_factory=lambda: ["--version"])
+    verify_interval_days: int = Field(default=7, ge=1, le=365)
     env_keys: list[str] = Field(default_factory=list[str])
     skill_mount_dir: str = ".praxis_skills"
     skill_dir_prefix: str = ""
@@ -172,6 +176,8 @@ class ExternalBackendConfig(BaseModel):
     input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
     output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
     capabilities: list[str] = Field(default_factory=list[str])
+    declared_skills: list[str] = Field(default_factory=list[str])
+    declared_agents: list[str] = Field(default_factory=list[str])
 
     @field_validator("skill_mount_dir")
     @classmethod
@@ -188,6 +194,7 @@ class ExternalBackendConfig(BaseModel):
 def _default_worker_backends() -> dict[str, ExternalBackendConfig]:
     return {
         "mimocode": ExternalBackendConfig(
+            adapter="mimocode",
             executable="wsl.exe",
             detached_args=[
                 "/home/wangfengye/.mimocode/bin/mimo",
@@ -309,6 +316,14 @@ def paused_tasks_path_for(home: Path) -> Path:
     return home / "paused-tasks.json"
 
 
+def backends_dir_for(home: Path) -> Path:
+    return home / "backends"
+
+
+def spaces_path_for(home: Path) -> Path:
+    return home / "spaces.toml"
+
+
 def load_config(home: Path | None = None) -> PraxisConfig:
     resolved_home = resolve_praxis_home(home)
     cfg_file = config_path_for(resolved_home)
@@ -403,6 +418,7 @@ allow = [
 ]
 
 [workers.backends.mimocode]
+adapter = "mimocode"
 executable = "wsl.exe"
 detached_args = [
   "/home/wangfengye/.mimocode/bin/mimo",

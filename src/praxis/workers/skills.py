@@ -33,6 +33,7 @@ class SkillSpec:
     source_dir: Path | None = None
     contains_private_data: bool = False
     is_builtin: bool = False
+    scope: str = "global"
 
 
 @dataclass(frozen=True)
@@ -237,6 +238,8 @@ def _build_skill_spec(
         first_line = body.splitlines()[0].strip().lstrip("# ").strip()
         description = first_line[:140]
     contains_private = bool(meta.get("contains_private_data", False))
+    scope_raw = meta.get("scope")
+    scope = str(scope_raw).strip() if scope_raw is not None and str(scope_raw).strip() else "global"
     return SkillSpec(
         name=name,
         description=description,
@@ -245,6 +248,7 @@ def _build_skill_spec(
         source_dir=source_dir,
         contains_private_data=contains_private,
         is_builtin=is_builtin,
+        scope=scope,
     )
 
 

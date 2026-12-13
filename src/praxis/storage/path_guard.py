@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from collections.abc import Collection
 from pathlib import Path
 
@@ -113,7 +114,9 @@ def is_sensitive_host_path(path: Path, *, praxis_home: Path | None = None) -> bo
     if resolved.is_relative_to(home):
         rel = resolved.relative_to(home)
         if rel.parts and normalize_segment(rel.parts[0]) in _SENSITIVE_HOME_DIRS:
-            return True
+            # Allow subdirectories inside the OS temp directory (on Windows, AppData/Local/Temp)
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            return not (resolved != temp_root and resolved.is_relative_to(temp_root))
 
     # Guard Windows system root (e.g. C:\Windows)
     win_dir = Path("C:/Windows")

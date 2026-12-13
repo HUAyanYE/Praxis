@@ -89,9 +89,38 @@ class JitEscalateActionPayload(BaseModel):
 
     action_type: Literal["jit_escalate"] = "jit_escalate"
     task_id: str = Field(min_length=1, max_length=64)
-    requested_capability: Literal["network_readonly", "worktree_write", "host_script"]
+    requested_capability: Literal[
+        "network_readonly",
+        "worktree_write",
+        "host_script",
+        "external_skill",
+    ]
+    target_skills: list[str] = Field(default_factory=list[str])
     justification: str = Field(min_length=1, max_length=300)
     duration_sec: int = Field(default=300, ge=30, le=3600)
+
+    @field_validator("target_skills")
+    @classmethod
+    def _val_target_skills(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            s = item.strip()
+            if not s or "*" in s or "?" in s:
+                raise ValueError(
+                    f"Invalid target_skill {item!r}: wildcards and empty names are forbidden."
+                )
+            if s not in cleaned:
+                cleaned.append(s)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _val_external_skill_targets(self) -> JitEscalateActionPayload:
+        if self.requested_capability == "external_skill" and not self.target_skills:
+            raise ValueError(
+                "JitEscalateActionPayload with requested_capability='external_skill' "
+                "must specify at least one explicit target_skill."
+            )
+        return self
 
 
 class HostCmdActionPayload(BaseModel):

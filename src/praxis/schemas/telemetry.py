@@ -25,6 +25,7 @@ class RunMetric(BaseModel):
     backend: str = Field(min_length=1, max_length=64)
     model: str = Field(min_length=1, max_length=120)
     role_profile: str | None = None
+    space: str | None = None
     skills_used: list[str] = Field(default_factory=list[str])
     est_tier: SizeTier
     active_sec: float = Field(ge=0.0)

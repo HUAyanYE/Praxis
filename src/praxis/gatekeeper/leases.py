@@ -7,13 +7,18 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from praxis.schemas.log import ULID_RE
 from praxis.storage.atomic import atomic_write_text, file_lock
 from praxis.storage.log_store import new_ulid
 
-RequestedCapability = Literal["network_readonly", "worktree_write", "host_script"]
+RequestedCapability = Literal[
+    "network_readonly",
+    "worktree_write",
+    "host_script",
+    "external_skill",
+]
 
 
 class CapabilityLease(BaseModel):
@@ -22,6 +27,7 @@ class CapabilityLease(BaseModel):
     lease_id: str
     task_id: str
     capability: RequestedCapability
+    target_skills: list[str] = Field(default_factory=list[str])
     approval_id: str
     granted_at: datetime
     expires_at: datetime
@@ -71,11 +77,13 @@ class CapabilityLeaseStore:
         approval_id: str,
         duration_sec: int,
         now: datetime,
+        target_skills: list[str] | None = None,
     ) -> CapabilityLease:
         lease = CapabilityLease(
             lease_id=new_ulid(now),
             task_id=task_id,
             capability=capability,
+            target_skills=list(target_skills or []),
             approval_id=approval_id,
             granted_at=now,
             expires_at=now + timedelta(seconds=duration_sec),
@@ -100,6 +108,20 @@ class CapabilityLeaseStore:
             and lease.is_active(now)
             for lease in self.load_all()
         )
+
+    def get_active_external_skills(self, *, task_id: str, now: datetime) -> list[str]:
+        """Return deduplicated list of external skills actively leased to `task_id`."""
+        skills: list[str] = []
+        for lease in self.load_all():
+            if (
+                lease.task_id == task_id
+                and lease.capability == "external_skill"
+                and lease.is_active(now)
+            ):
+                for skill in lease.target_skills:
+                    if skill not in skills:
+                        skills.append(skill)
+        return skills
 
     def revoke_task_leases(self, task_id: str) -> int:
         with file_lock(self.leases_path):

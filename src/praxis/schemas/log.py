@@ -45,6 +45,7 @@ class WorkerOutcomePayload(BaseModel):
     status: Literal["succeeded", "failed", "aborted_loop", "detached_completed"]
     summary: str = Field(min_length=1, max_length=16_000)
     repo: str | None = None
+    space: str | None = None
     artifacts: list[str] = Field(default_factory=list)
     transcript_ref: str | None = None
 
@@ -123,6 +124,8 @@ def extract_searchable_text(event: LogEvent) -> str:
         parts = [p.summary, f"task:{p.task_id}", f"backend:{p.backend}"]
         if p.repo:
             parts.append(f"repo:{p.repo}")
+        if p.space:
+            parts.append(f"space:{p.space}")
         parts.extend(p.artifacts)
         return "\n".join(part for part in parts if part)
     if isinstance(p, ExternalEventPayload):

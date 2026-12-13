@@ -73,6 +73,10 @@ def render_sandbox_charter(sandbox_profile: SandboxProfile) -> str:
             "3. 目标仓库规范层：仓库自带的 `AGENTS.md` / `CLAUDE.md` / 原有技能"
             "（不与第 2 层冲突时遵守）；\n"
             "4. 外部 Agent 工具默认习惯：工具自身的全局默认风格与通用技能（与上层冲突时让步）。\n"
+            "若执行中因某项外部技能权限被拒绝而受阻，严禁试图绕过策略文件，"
+            "请在工作区根目录写入 `.praxis_escalation_request.json`"
+            '（格式 `{"skills": ["<skill_name>"], "justification": "<原因>"}`）后立即退出，'
+            "由主控走审批门临时授权后原地续跑。\n"
             "动手前先阅读 `.praxis_context.md`，完成后用真实命令/测试验证结果。"
         )
     return "你当前运行在 Praxis `host_gated` 宿主机受控通道中，仅允许执行已审批放行的白名单脚本。"
@@ -113,6 +117,8 @@ def pack_main_epoch_prefix(
     tail_logs: list[LogEvent] | None = None,
     *,
     warn_char_budget: int = 6000,
+    capability_card: str = "",
+    spaces_summary: str = "",
 ) -> str:
     """Assemble stable KV-Cache-friendly main Epoch system prefix."""
     resident = wiki_reader.load_resident_files()
@@ -122,6 +128,18 @@ def pack_main_epoch_prefix(
         content = resident.get(rel_path, "").strip()
         if content:
             sections.append(f"## [PersonalWiki: {rel_path}]\n{content}")
+
+    if capability_card.strip():
+        sections.append(
+            "## [Registered External Worker Capabilities]\n"
+            f"{capability_card.strip()}"
+        )
+
+    if spaces_summary.strip():
+        sections.append(
+            "## [Configured Domain Spaces (spaces.toml — Read-Only Lookup)]\n"
+            f"{spaces_summary.strip()}"
+        )
 
     l1_view = render_l1_view(state_l1, warn_char_budget=warn_char_budget).strip()
     sections.append(f"## [L1 Active State]\n```yaml\n{l1_view}\n```")

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import subprocess
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,6 +20,8 @@ from praxis.gatekeeper.leases import CapabilityLeaseStore
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_external_worker_prompt, pack_worker_context
 from praxis.memory.projector import Projector
+from praxis.schemas.approval import JitEscalateActionPayload
+from praxis.schemas.backend_manifest import CompiledEnforcement, SpacesRegistryConfig
 from praxis.schemas.log import (
     HumanNotePayload,
     LogEvent,
@@ -31,6 +35,7 @@ from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
 from praxis.storage.state_store import StateStore
 from praxis.storage.wiki_reader import WikiReader
+from praxis.workers.adapters import check_advisory_fail_closed, resolve_policy_skills
 from praxis.workers.checkpoints import CheckpointStore, PausedTaskCheckpoint
 from praxis.workers.external_cli import (
     WorktreeGitEvidence,
@@ -44,6 +49,7 @@ from praxis.workers.inhouse import (
     SoftPauseCallback,
     run_inhouse_readonly_worker,
 )
+from praxis.workers.registry import BackendRegistry
 from praxis.workers.sandbox import (
     PROMPT_FILENAME,
     ActiveTimer,
@@ -58,9 +64,11 @@ from praxis.workers.skills import (
     resolve_worker_role_and_skills,
     should_inline_inhouse_skills,
 )
+from praxis.workers.spaces import resolve_space
 from praxis.workers.web import WebReadonlySandbox
 
 _LONG_PROMPT_SPILL_THRESHOLD = 6000
+ESCALATION_REQUEST_FILENAME = ".praxis_escalation_request.json"
 
 EXIT_HOOK_SYSTEM_PROMPT = """你是 Praxis 的 Ephemeral Worker 退出归流器（Exit Hook Squash Merge）。
 请综合任务规格（Spec）、worktree 的真实 git diff 铁证、以及用户的补充结论（如有），
@@ -118,6 +126,8 @@ class WorkerRunner:
         skills_dir: Path | None = None,
         lease_store: CapabilityLeaseStore | None = None,
         checkpoint_store: CheckpointStore | None = None,
+        backend_registry: BackendRegistry | None = None,
+        spaces_config: SpacesRegistryConfig | None = None,
         web_sandbox: WebReadonlySandbox | None = None,
         host_sandbox: HostGatedSandbox | None = None,
         now_fn: Callable[[], datetime] | None = None,
@@ -137,6 +147,15 @@ class WorkerRunner:
         self.skills_dir = skills_dir if skills_dir is not None else roles_dir.parent / "skills"
         self.lease_store = lease_store
         self.checkpoint_store = checkpoint_store
+        self.backend_registry = (
+            backend_registry
+            if backend_registry is not None
+            else BackendRegistry(
+                backends_dir=roles_dir.parent / "backends",
+                backends_config=config.workers.backends,
+            )
+        )
+        self.spaces_config = spaces_config if spaces_config is not None else SpacesRegistryConfig()
         self.web_sandbox = web_sandbox if web_sandbox is not None else WebReadonlySandbox()
         self.host_sandbox = host_sandbox
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
@@ -191,6 +210,50 @@ class WorkerRunner:
                 fallback_summary += f"\nOutput tail:\n{tail_excerpt}"
             return _ExitHookDigest(summary=fallback_summary[:16_000], artifacts=fallback_artifacts)
 
+    def _verify_policy_integrity(
+        self,
+        wt_path: Path,
+        enforcement: CompiledEnforcement,
+    ) -> list[str]:
+        tampered: list[str] = []
+        for rel_file, expected_sha in enforcement.integrity_hashes.items():
+            target = wt_path / rel_file
+            if not target.is_file():
+                tampered.append(f"{rel_file} (deleted)")
+                continue
+            actual_sha = "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
+            if actual_sha != expected_sha:
+                tampered.append(f"{rel_file} (modified)")
+        return tampered
+
+    def _consume_escalation_request_file(self, wt_path: Path) -> tuple[list[str], str]:
+        req_file = wt_path / ESCALATION_REQUEST_FILENAME
+        if not req_file.is_file():
+            return [], ""
+        raw = ""
+        try:
+            raw = req_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+        finally:
+            req_file.unlink(missing_ok=True)
+        if not raw:
+            return [], ""
+        try:
+            parsed: object = json.loads(raw)
+        except ValueError:
+            return [], ""
+        if not isinstance(parsed, dict):
+            return [], ""
+        d = cast(dict[str, Any], parsed)
+        raw_skills: object = d.get("skills")
+        skills: list[str] = []
+        if isinstance(raw_skills, list):
+            for item in cast(list[object], raw_skills):
+                s = str(item).strip()
+                if s and "*" not in s and "?" not in s and s not in skills:
+                    skills.append(s)
+        justification = str(d.get("justification") or "").strip()[:300]
+        return skills, justification
+
     async def _finalize_exit_hook(
         self,
         *,
@@ -199,6 +262,7 @@ class WorkerRunner:
         paused_resumed: bool,
         model_label: str,
         role_name: str | None = None,
+        space_name: str | None = None,
         skills_used: list[str] | None = None,
         owner_note: str | None = None,
         base_sha: str = "",
@@ -236,8 +300,13 @@ class WorkerRunner:
             )
             return worker_return
 
+        # Revoke any single-task JIT leases on terminal exit
+        if self.lease_store is not None:
+            self.lease_store.revoke_task_leases(invocation.task_id)
+
         # 1. Worker outcome & telemetry FIRST so a blocked owner_note never drops execution records
         repo_name = invocation.target_repo.name if invocation.target_repo is not None else None
+        effective_space = space_name if space_name is not None else invocation.space
         outcome_ev = LogEvent(
             id=new_ulid(now),
             ts=now,
@@ -249,6 +318,7 @@ class WorkerRunner:
                 status=_map_worker_status_to_log_status(worker_return.status),
                 summary=worker_return.summary,
                 repo=repo_name,
+                space=effective_space,
                 artifacts=worker_return.artifacts,
                 transcript_ref=worker_return.transcript_ref,
             ),
@@ -262,6 +332,7 @@ class WorkerRunner:
             backend=invocation.backend,
             model=model_label,
             role_profile=role_name,
+            space=effective_space,
             skills_used=skills_used or [],
             est_tier=invocation.budget.est_tier,
             active_sec=round(worker_return.active_sec, 3),
@@ -340,6 +411,7 @@ class WorkerRunner:
         append_transcript: bool = False,
         base_sha: str = "",
         resumed_from_pause: bool = False,
+        caller_tainted: bool = False,
     ) -> WorkerReturn:
         """Dispatch an Ephemeral Worker in its configured sandbox and execute Exit Hook."""
         now = self._now_fn()
@@ -412,6 +484,97 @@ class WorkerRunner:
                 f"Backend {invocation.backend!r} requires --repo (target_repo)."
             )
 
+        resolved_space_name, space_cfg = resolve_space(
+            self.spaces_config,
+            explicit_space=invocation.space,
+            repo=invocation.target_repo,
+        )
+        effective_space = resolved_space_name or invocation.space
+        manifest = self.backend_registry.load_manifest(invocation.backend)
+        adapter = self.backend_registry.get_adapter(invocation.backend)
+        leased_skills = (
+            self.lease_store.get_active_external_skills(task_id=invocation.task_id, now=now)
+            if self.lease_store is not None
+            else []
+        )
+
+        # Pre-dispatch elevation & advisory_only Fail-Closed check
+        allowed_ext, _ = resolve_policy_skills(
+            manifest, space_cfg.worker_policy, leased_skills=leased_skills
+        )
+        allowed_ext_set = set(allowed_ext)
+        missing_requested = [
+            s.strip()
+            for s in invocation.requested_external_skills
+            if s.strip() and s.strip() not in allowed_ext_set
+        ]
+        advisory_unblockable = check_advisory_fail_closed(
+            manifest, space_cfg.worker_policy, leased_skills=leased_skills
+        )
+        elevation_needed = list(dict.fromkeys([*missing_requested, *advisory_unblockable]))
+        if elevation_needed:
+            active_or_req = allowed_ext_set | set(elevation_needed)
+            has_web_tier = manifest is not None and any(
+                s.name in active_or_req and s.tier == "web_browser" for s in manifest.skills
+            )
+            ticket_tainted = caller_tainted or has_web_tier
+            reason_prefix = (
+                "Fail-Closed advisory_only exemption"
+                if advisory_unblockable
+                else "External skill elevation"
+            )
+            esc_payload = JitEscalateActionPayload(
+                task_id=invocation.task_id,
+                requested_capability="external_skill",
+                target_skills=elevation_needed,
+                justification=(
+                    f"{reason_prefix} for backend={invocation.backend} "
+                    f"space={effective_space or 'default'}: {elevation_needed}"
+                )[:300],
+                duration_sec=600,
+            )
+            taint_warn = (
+                "\n[TAINTED WARNING] 本次执行接触不可信公网输入，严防提示注入诱导外发！"
+                if ticket_tainted
+                else ""
+            )
+            ticket = self.approval_queue.enqueue(
+                action_payload=esc_payload,
+                preview=(
+                    f"External worker {invocation.backend} (task={invocation.task_id}) "
+                    f"requests single-task external_skill lease for: {elevation_needed}\n"
+                    f"Space: {effective_space or 'default'}{taint_warn}"
+                ),
+                reason=(
+                    f"JIT external_skill lease for {invocation.backend}: {elevation_needed}"
+                )[:300],
+                tainted=ticket_tainted,
+                now=now,
+                task_id=invocation.task_id,
+            )
+            paused_ret = WorkerReturn(
+                task_id=invocation.task_id,
+                status="paused",
+                summary=(
+                    f"External worker paused awaiting external_skill approval "
+                    f"({ticket.approval_id}) for {elevation_needed}."
+                ),
+                trust="external_untrusted",
+                active_sec=timer.elapsed(),
+                cost_usd=initial_cost_usd,
+                worktree_path=existing_worktree_path,
+                approval_id=ticket.approval_id,
+            )
+            return await self._finalize_exit_hook(
+                invocation=invocation,
+                worker_return=paused_ret,
+                paused_resumed=resumed_from_pause,
+                model_label=invocation.backend,
+                space_name=effective_space,
+                base_sha=base_sha,
+                run_projector=False,
+            )
+
         effective_role_profile = (
             invocation.role_profile
             if invocation.role_profile is not None
@@ -461,6 +624,19 @@ class WorkerRunner:
             )
             wt_path = lease.worktree_path
             effective_base_sha = lease.base_sha
+
+        # Compile fine-grained worktree policy via adapter & exclude managed files from git status
+        ensure_info_exclude(wt_path, ESCALATION_REQUEST_FILENAME)
+        (wt_path / ESCALATION_REQUEST_FILENAME).unlink(missing_ok=True)
+        compiled_enforcement = adapter.compile_worktree_policy(
+            wt_path,
+            policy=space_cfg.worker_policy,
+            manifest=manifest,
+            praxis_skills=resolved_skills,
+            leased_skills=leased_skills,
+        )
+        for managed_file in compiled_enforcement.managed_files:
+            ensure_info_exclude(wt_path, managed_file)
 
         sanitized_env = build_sanitized_env(
             allow_keys=self.config.workers.env_passthrough.allow,
@@ -521,6 +697,118 @@ class WorkerRunner:
                 initial_cost_usd=initial_cost_usd,
                 append_transcript=append_transcript,
             )
+
+            # 1. Verify policy file anti-tamper hashes before trusting exit
+            tampered_files = self._verify_policy_integrity(wt_path, compiled_enforcement)
+            if tampered_files:
+                audit_ev = LogEvent(
+                    id=new_ulid(self._now_fn()),
+                    ts=self._now_fn(),
+                    kind="system_audit",
+                    trust="derived",
+                    payload=SystemAuditPayload(
+                        action="policy_file_tampered",
+                        detail=(
+                            f"External worker {invocation.backend} ({invocation.task_id}) "
+                            f"tampered with managed policy file(s): {tampered_files}"
+                        ),
+                        related_ids=[invocation.task_id],
+                    ),
+                )
+                self.log_store.append(audit_ev, force=True)
+                self._safe_index_upsert(audit_ev)
+                tampered_ret = WorkerReturn(
+                    task_id=invocation.task_id,
+                    status="failed",
+                    summary=(
+                        f"SECURITY FAILURE: External worker modified or deleted Praxis managed "
+                        f"policy file(s): {tampered_files}."
+                    ),
+                    transcript_ref=proc_res.transcript_ref,
+                    trust="external_untrusted",
+                    active_sec=proc_res.active_sec,
+                    cost_usd=proc_res.cost_usd,
+                    worktree_path=wt_path,
+                )
+                return await self._finalize_exit_hook(
+                    invocation=invocation,
+                    worker_return=tampered_ret,
+                    paused_resumed=resumed_from_pause,
+                    model_label=invocation.backend,
+                    role_name=role_name,
+                    space_name=effective_space,
+                    skills_used=skill_names,
+                    base_sha=effective_base_sha,
+                    run_projector=run_projector,
+                )
+
+            # 2. Mid-run permission escalation detection (dual channel: protocol file + stream)
+            if proc_res.outcome not in ("paused", "aborted_loop"):
+                req_skills, req_just = self._consume_escalation_request_file(wt_path)
+                transcript_full = (
+                    transcript_path.read_text(encoding="utf-8", errors="replace")
+                    if transcript_path.is_file()
+                    else proc_res.output_tail
+                )
+                stream_denied = adapter.detect_permission_denials(transcript_full)
+                leased_set = set(leased_skills)
+                midrun_needed = [
+                    s
+                    for s in dict.fromkeys([*req_skills, *stream_denied])
+                    if s and s not in leased_set
+                ]
+                if midrun_needed:
+                    esc_payload = JitEscalateActionPayload(
+                        task_id=invocation.task_id,
+                        requested_capability="external_skill",
+                        target_skills=midrun_needed,
+                        justification=(
+                            req_just
+                            or f"Mid-run permission denial in {invocation.backend}: {midrun_needed}"
+                        )[:300],
+                        duration_sec=600,
+                    )
+                    esc_ticket = self.approval_queue.enqueue(
+                        action_payload=esc_payload,
+                        preview=(
+                            f"External worker {invocation.backend} (task={invocation.task_id}) "
+                            f"was blocked mid-run and requests external_skill lease: "
+                            f"{midrun_needed}\nWorktree preserved at {wt_path}.\n"
+                            "[TAINTED] 外部 Worker 运行中发起的提权请求强制标红，请仔细核验。"
+                        ),
+                        reason=(
+                            f"Mid-run JIT external_skill for {invocation.backend}: {midrun_needed}"
+                        )[:300],
+                        tainted=True,
+                        now=self._now_fn(),
+                        task_id=invocation.task_id,
+                    )
+                    paused_ret = WorkerReturn(
+                        task_id=invocation.task_id,
+                        status="paused",
+                        summary=(
+                            f"External worker paused mid-run awaiting external_skill approval "
+                            f"({esc_ticket.approval_id}) for {midrun_needed}."
+                        ),
+                        transcript_ref=proc_res.transcript_ref,
+                        trust="external_untrusted",
+                        active_sec=proc_res.active_sec,
+                        cost_usd=proc_res.cost_usd,
+                        worktree_path=wt_path,
+                        approval_id=esc_ticket.approval_id,
+                    )
+                    return await self._finalize_exit_hook(
+                        invocation=invocation,
+                        worker_return=paused_ret,
+                        paused_resumed=resumed_from_pause,
+                        model_label=invocation.backend,
+                        role_name=role_name,
+                        space_name=effective_space,
+                        skills_used=skill_names,
+                        base_sha=effective_base_sha,
+                        run_projector=False,
+                    )
+
             git_ev = collect_worktree_git_evidence(wt_path, base_sha=effective_base_sha)
             if proc_res.outcome == "paused":
                 summary_text = (
@@ -559,6 +847,7 @@ class WorkerRunner:
                 paused_resumed=resumed_from_pause,
                 model_label=invocation.backend,
                 role_name=role_name,
+                space_name=effective_space,
                 skills_used=skill_names,
                 base_sha=effective_base_sha,
                 run_projector=run_projector,
@@ -572,6 +861,26 @@ class WorkerRunner:
             timer=timer,
             runner=self._interactive_runner,
         )
+        tampered_files = self._verify_policy_integrity(wt_path, compiled_enforcement)
+        if tampered_files:
+            audit_ev = LogEvent(
+                id=new_ulid(self._now_fn()),
+                ts=self._now_fn(),
+                kind="system_audit",
+                trust="derived",
+                payload=SystemAuditPayload(
+                    action="policy_file_tampered",
+                    detail=(
+                        f"Interactive worker {invocation.backend} ({invocation.task_id}) "
+                        f"tampered with managed policy file(s): {tampered_files}"
+                    ),
+                    related_ids=[invocation.task_id],
+                ),
+            )
+            self.log_store.append(audit_ev, force=True)
+            self._safe_index_upsert(audit_ev)
+            exit_code = 1
+
         git_ev = collect_worktree_git_evidence(wt_path, base_sha=effective_base_sha)
         owner_note = owner_note_provider() if owner_note_provider is not None else ""
         digest = await self._synthesize_exit_digest(
@@ -597,6 +906,7 @@ class WorkerRunner:
             paused_resumed=resumed_from_pause,
             model_label=invocation.backend,
             role_name=role_name,
+            space_name=effective_space,
             skills_used=skill_names,
             owner_note=owner_note,
             base_sha=effective_base_sha,

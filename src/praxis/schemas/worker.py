@@ -42,6 +42,8 @@ class WorkerInvocation(BaseModel):
     mode: WorkerMode
     role_profile: str | None = None
     extra_skills: list[str] = Field(default_factory=list[str])
+    space: str | None = None
+    requested_external_skills: list[str] = Field(default_factory=list[str])
     backend: str = Field(min_length=1, max_length=64)
     sandbox_profile: SandboxProfile
     target_repo: Path | None = None

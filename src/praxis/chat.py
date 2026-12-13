@@ -24,17 +24,26 @@ from praxis.memory.context_packer import pack_main_epoch_prefix
 from praxis.memory.distiller import Distiller, DistillResult
 from praxis.memory.projector import Projector
 from praxis.schemas.approval import ApprovalTicket
+from praxis.schemas.backend_manifest import DispatchPlan
 from praxis.schemas.log import EpochDigestPayload, LogEvent, TrustLevel
-from praxis.schemas.worker import WorkerBudget, WorkerInvocation
+from praxis.schemas.worker import SizeTier, WorkerBudget, WorkerInvocation
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
 from praxis.storage.path_guard import is_sensitive_host_path
 from praxis.storage.state_store import StateStore
 from praxis.storage.wiki_reader import WikiReader
 from praxis.workers.bottlenecks import analyze_bottlenecks
+from praxis.workers.dispatcher import build_dispatch_plan, dispatch_plan_to_invocation
 from praxis.workers.runner import WorkerRunner
 from praxis.workers.sandbox import HostGatedSandbox
 from praxis.workers.skills import list_available_roles, list_available_skills
+from praxis.workers.spaces import render_spaces_summary
+from praxis.workers.worktree_ops import (
+    diff_worktree,
+    get_worktree_info,
+    list_worktrees,
+    merge_worktree,
+)
 
 MAX_TOOL_ROUNDS_PER_TURN = 8
 OVERLAP_TAIL_TURNS = 3
@@ -164,6 +173,42 @@ WORKER_DELEGATION_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_worker_dispatch",
+            "description": (
+                "为重型编程/文档/外部生态任务无状态生成确定性 DispatchPlan（查 spaces.toml），"
+                "交由主控交互层确定性渲染确认卡片并经用户 [y/N] 签字后才真正派发执行。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "spec": {"type": "string", "description": "交给 Worker 的完整任务规格"},
+                    "space": {"type": "string", "description": "可选：命中的领域 space 名"},
+                    "repo": {"type": "string", "description": "可选：目标 Git 仓库目录绝对路径"},
+                    "backend": {"type": "string", "description": "可选：目标后端名（默认查表）"},
+                    "role": {
+                        "type": "string",
+                        "description": "可选：角色名（默认 software-engineer）",
+                    },
+                    "requested_external_skills": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：如需申请策略外外部技能（将触发 jit_escalate 审批）",
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["S", "M", "L"],
+                        "default": "M",
+                    },
+                    "rationale": {"type": "string", "description": "简要派发理由"},
+                },
+                "required": ["spec"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 
@@ -213,6 +258,7 @@ class ChatEngine:
         self.tool_calls_executed: list[str] = []
         self.taint = TaintContext()
         self._active_draft_path: Path | None = None
+        self.pending_dispatch_plan: DispatchPlan | None = None
         self.start_new_epoch(overlap_messages=[])
 
     def now(self) -> datetime:
@@ -279,11 +325,23 @@ class ChatEngine:
             limit=5,
             skip_system_audit=True,
         )
+        capability_card = (
+            self.worker_runner.backend_registry.render_capability_card()
+            if self.worker_runner is not None
+            else ""
+        )
+        spaces_summary = (
+            render_spaces_summary(self.worker_runner.spaces_config)
+            if self.worker_runner is not None
+            else ""
+        )
         prefix = pack_main_epoch_prefix(
             self.wiki_reader,
             state,
             tail_logs=tail_logs,
             warn_char_budget=self.config.l1.warn_char_budget,
+            capability_card=capability_card,
+            spaces_summary=spaces_summary,
         )
         self.messages = [{"role": "system", "content": prefix}, *overlap_messages]
         self._epoch_new_turn_start_idx = len(self.messages)
@@ -445,6 +503,59 @@ class ChatEngine:
             return (
                 f"[Sub-Worker ({role}) | trust={ret.trust} | task={ret.task_id} | "
                 f"active={ret.active_sec:.1f}s]\n{ret.summary}"
+            )
+
+        if name == "plan_worker_dispatch":
+            if self.worker_runner is None:
+                return "[Tool Error] WorkerRunner is not attached."
+            spec = str(args.get("spec") or "").strip()
+            if not spec:
+                return "[Tool Error] spec must not be empty."
+            repo_raw = str(args.get("repo") or "").strip()
+            repo_path: Path | None = None
+            if repo_raw:
+                cand_repo = Path(repo_raw).expanduser().resolve()
+                if is_sensitive_host_path(cand_repo) or not (cand_repo / ".git").exists():
+                    return (
+                        f"[Tool Error] Disallowed repo path {repo_raw!r}: must be a real Git "
+                        "repository outside sensitive home/system directories."
+                    )
+                repo_path = cand_repo
+            raw_ext: object = args.get("requested_external_skills")
+            req_ext = (
+                [str(s).strip() for s in cast(list[object], raw_ext) if str(s).strip()]
+                if isinstance(raw_ext, list)
+                else []
+            )
+            tier_raw = str(args.get("tier") or "M").upper()
+            tier_val: SizeTier = (
+                "S" if tier_raw == "S" else ("L" if tier_raw == "L" else "M")
+            )
+            try:
+                plan = build_dispatch_plan(
+                    config=self.config,
+                    spaces_cfg=self.worker_runner.spaces_config,
+                    registry=self.worker_runner.backend_registry,
+                    roles_dir=self.worker_runner.roles_dir,
+                    skills_dir=self.worker_runner.skills_dir,
+                    spec=spec,
+                    nominated_space=str(args.get("space") or "").strip() or None,
+                    repo=repo_path,
+                    backend=str(args.get("backend") or "").strip() or None,
+                    role_profile=str(args.get("role") or "").strip() or None,
+                    requested_external_skills=req_ext,
+                    est_tier=tier_val,
+                    rationale=str(args.get("rationale") or "").strip(),
+                )
+            except (PraxisError, ValueError) as exc:
+                return f"[Tool Error] {exc}"
+            self.pending_dispatch_plan = plan
+            return (
+                "[DispatchPlan Prepared — Awaiting Deterministic Owner Confirmation]\n"
+                f"space={plan.target_space or 'default'} backend={plan.backend} "
+                f"role={plan.role_profile} repo={plan.target_repo} "
+                f"skills={plan.skills} elevation={plan.elevation_required_skills}\n"
+                "请向用户简要说明此派发方案；交互层将在本轮结束后直接弹出确定性 [y/N] 确认。"
             )
 
         return f"[Tool Error] Unknown tool: {name}"
@@ -838,6 +949,13 @@ async def handle_chat_worker_command(
             "/rebuild-l1",
             "/roles",
             "/skills",
+            "/backends",
+            "/spaces",
+            "/dispatch",
+            "/worktrees",
+            "/diff",
+            "/followup",
+            "/merge",
             "/web",
             "/red-team",
             "/run",
@@ -974,6 +1092,210 @@ async def handle_chat_worker_command(
             for s in skills:
                 table.add_row(s.name, "yes" if s.contains_private_data else "no", s.description)
             console.print(table)
+            return True
+
+        if cmd == "/backends":
+            table = Table(title="External Worker Backends")
+            table.add_column("Backend", style="bold cyan")
+            table.add_column("Adapter")
+            table.add_column("Version")
+            table.add_column("Enforcement")
+            table.add_column("Skills", justify="right")
+            for name, bcfg in sorted(engine.config.workers.backends.items()):
+                m = runner.backend_registry.load_manifest(name)
+                if m is None:
+                    table.add_row(name, bcfg.adapter, "-", "[yellow]unregistered[/yellow]", "0")
+                else:
+                    table.add_row(
+                        name,
+                        m.adapter,
+                        m.cli_version or "?",
+                        m.enforcement_level,
+                        str(len(m.skills)),
+                    )
+            console.print(table)
+            return True
+
+        if cmd == "/spaces":
+            sc = runner.spaces_config
+            table = Table(title="Domain Spaces (spaces.toml)")
+            table.add_column("Space", style="bold cyan")
+            table.add_column("Repo")
+            table.add_column("Allow Tiers", style="green")
+            table.add_column("Deny Globs", style="yellow")
+            table.add_row(
+                "[default]",
+                "-",
+                ", ".join(sc.default.worker_policy.allow_tiers) or "-",
+                ", ".join(sc.default.worker_policy.deny_skills) or "-",
+            )
+            for sname, sp in sorted(sc.spaces.items()):
+                table.add_row(
+                    f"{sname} (archived)" if sp.archived else sname,
+                    str(sp.repo) if sp.repo is not None else "-",
+                    ", ".join(sp.worker_policy.allow_tiers) or "-",
+                    ", ".join(sp.worker_policy.deny_skills) or "-",
+                )
+            console.print(table)
+            return True
+
+        if cmd == "/worktrees":
+            paused: set[str] = (
+                {cp.task_id for cp in runner.checkpoint_store.load_all()}
+                if runner.checkpoint_store is not None
+                else set()
+            )
+            items = list_worktrees(engine.config.workers.worktrees_root, paused_task_ids=paused)
+            if not items:
+                console.print("[dim]当前无活跃隔离 worktree。[/dim]")
+                return True
+            table = Table(title="Active Praxis Worktrees")
+            table.add_column("Task ID", style="bold cyan", no_wrap=True)
+            table.add_column("Branch")
+            table.add_column("Files", justify="right")
+            table.add_column("Repo")
+            for w in items:
+                table.add_row(w.task_id, w.branch_name, str(len(w.changed_files)), str(w.repo_root))
+            console.print(table)
+            return True
+
+        if cmd == "/diff":
+            if not arg_rest:
+                console.print("[yellow]用法: /diff <task_id>[/yellow]")
+                return True
+            console.print(diff_worktree(engine.config.workers.worktrees_root, arg_rest.split()[0]))
+            return True
+
+        if cmd == "/followup":
+            parts = arg_rest.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print("[yellow]用法: /followup <task_id> <补充修订要求>[/yellow]")
+                return True
+            tid, follow_spec = parts[0], parts[1].strip()
+            info = get_worktree_info(engine.config.workers.worktrees_root, tid)
+            backends = sorted(engine.config.workers.backends.keys())
+            if not backends:
+                console.print("[red]未配置任何外部 Worker 后端。[/red]")
+                return True
+            inv = WorkerInvocation(
+                task_id=tid,
+                mode="detached",
+                backend=backends[0],
+                sandbox_profile="worktree_native",
+                target_repo=info.repo_root,
+                spec=follow_spec,
+                budget=WorkerBudget(
+                    est_tier="M",
+                    soft_pause_sec=engine.config.workers.soft_pause_sec.M,
+                    hard_ceiling_usd=engine.config.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=engine.config.workers.hard_ceiling_sec,
+                ),
+            )
+            status = Status(f"[dim]在原 worktree {tid} 上原地续改中...[/dim]", console=console)
+            active_status[0] = status
+            status.start()
+            try:
+                ret = await runner.run(
+                    inv,
+                    existing_worktree_path=info.worktree_path,
+                    append_transcript=True,
+                    on_jit_escalate=_interactive_jit_prompt,
+                    caller_tainted=engine.taint.tainted,
+                )
+            finally:
+                status.stop()
+                active_status[0] = None
+            engine.taint.mark_tainted(f"followup:{ret.task_id}")
+            console.print(
+                f"[green]原地续改完成[/green] task={ret.task_id} status={ret.status} "
+                f"active={ret.active_sec:.1f}s\n{ret.summary}"
+            )
+            return True
+
+        if cmd == "/merge":
+            if not arg_rest:
+                console.print("[yellow]用法: /merge <task_id>[/yellow]")
+                return True
+            tid = arg_rest.split()[0]
+            pre = merge_worktree(
+                engine.config.workers.worktrees_root,
+                tid,
+                log_store=engine.log_store,
+                index_db=engine.index_db,
+                now=now,
+                dry_run=True,
+            )
+            if pre.has_conflicts:
+                console.print(f"[bold red]检测到合入冲突（主仓库未改动）:[/bold red] {pre.detail}")
+                return True
+            if "No changes to merge" in pre.detail:
+                console.print(f"[dim]{pre.detail}[/dim]")
+                return True
+            ans = console.input(
+                f"[bold yellow]确认将 {pre.branch_name} 合入 {pre.repo_root}? [y/N]: [/bold yellow]"
+            ).strip()
+            if ans.lower() not in ("y", "yes"):
+                console.print("[dim]已取消合入。[/dim]")
+                return True
+            merged = merge_worktree(
+                engine.config.workers.worktrees_root,
+                tid,
+                log_store=engine.log_store,
+                index_db=engine.index_db,
+                now=now,
+                dry_run=False,
+            )
+            console.print(f"[green]合入完成:[/green] {merged.detail}")
+            return True
+
+        if cmd == "/dispatch":
+            if not arg_rest:
+                console.print(
+                    "[yellow]用法: /dispatch [--space S] [--repo R] [--backend B] "
+                    "[--role ROLE] [--ext-skill SK] <任务说明>[/yellow]"
+                )
+                return True
+            rest_d = arg_rest
+            sp_opt: str | None = None
+            rp_opt: Path | None = None
+            bk_opt: str | None = None
+            rl_opt: str | None = None
+            ext_opts: list[str] = []
+            while rest_d.startswith("--"):
+                toks = rest_d.split(maxsplit=2)
+                if len(toks) < 2:
+                    break
+                flag, val = toks[0], toks[1]
+                tail_d = toks[2].strip() if len(toks) > 2 else ""
+                if flag == "--space":
+                    sp_opt = val
+                elif flag == "--repo":
+                    rp_opt = Path(val)
+                elif flag == "--backend":
+                    bk_opt = val
+                elif flag == "--role":
+                    rl_opt = val
+                elif flag == "--ext-skill":
+                    ext_opts.append(val)
+                else:
+                    break
+                rest_d = tail_d
+            plan = build_dispatch_plan(
+                config=engine.config,
+                spaces_cfg=runner.spaces_config,
+                registry=runner.backend_registry,
+                roles_dir=runner.roles_dir,
+                skills_dir=runner.skills_dir,
+                spec=rest_d,
+                explicit_space=sp_opt,
+                repo=rp_opt,
+                backend=bk_opt,
+                role_profile=rl_opt,
+                requested_external_skills=ext_opts,
+            )
+            await confirm_and_execute_dispatch_plan(
+                engine, console, plan, on_jit_escalate=_interactive_jit_prompt
+            )
             return True
 
         if cmd == "/web":
@@ -1341,6 +1663,79 @@ def handle_chat_approval_command(
     return False
 
 
+async def confirm_and_execute_dispatch_plan(
+    engine: ChatEngine,
+    console: Console,
+    plan: DispatchPlan,
+    *,
+    on_jit_escalate: Callable[[ApprovalTicket], Any] | None = None,
+) -> None:
+    """Deterministic Python confirmation gate for DispatchPlan (never delegates params to LLM)."""
+    runner = engine.worker_runner
+    if runner is None:
+        console.print("[yellow]当前会话未挂载 WorkerRunner。[/yellow]")
+        return
+
+    body_lines = [
+        f"Space:    {plan.target_space or 'default (conservative fallback)'}",
+        f"Backend:  {plan.backend} ({plan.mode} / {plan.sandbox_profile})",
+        f"Role:     {plan.role_profile}",
+        f"Repo:     {plan.target_repo or '(none)'}",
+        f"Skills:   {', '.join(plan.skills) or '(none)'}",
+        f"AllowExt: {', '.join(plan.allowed_external_skills[:8]) or '(none)'}",
+        f"Spec:     {plan.spec[:240]}",
+    ]
+    if plan.elevation_required_skills:
+        body_lines.append(
+            f"[bold yellow]Elevation Needed (jit_escalate):[/bold yellow] "
+            f"{', '.join(plan.elevation_required_skills)}"
+        )
+    if plan.advisory_fail_closed_reason:
+        body_lines.append(f"[bold red]Fail-Closed:[/bold red] {plan.advisory_fail_closed_reason}")
+    if plan.tainted_web_capability or engine.taint.tainted:
+        body_lines.append("[bold red][TAINTED][/bold red] 涉及公网/外部不可信输入")
+
+    console.print(Panel("\n".join(body_lines), title="Deterministic DispatchPlan Confirmation"))
+    try:
+        ans = console.input("[bold yellow]确认执行此派发计划? [y/N]: [/bold yellow]").strip()
+    except (EOFError, KeyboardInterrupt):
+        console.print("[dim]已取消派发。[/dim]")
+        return
+    if ans.lower() not in ("y", "yes"):
+        console.print("[dim]已取消派发。[/dim]")
+        return
+
+    now = engine.now()
+    inv = dispatch_plan_to_invocation(plan, task_id=new_ulid(now), config=engine.config)
+    status = Status(
+        f"[dim]正在派发 Worker {plan.backend} ({inv.task_id})...[/dim]",
+        console=console,
+    )
+    status.start()
+    try:
+        ret = await runner.run(
+            inv,
+            on_jit_escalate=on_jit_escalate,
+            caller_tainted=engine.taint.tainted,
+        )
+    finally:
+        status.stop()
+
+    if ret.trust == "external_untrusted":
+        engine.taint.mark_tainted(f"dispatch:{ret.task_id}")
+    if ret.status == "paused" and ret.approval_id:
+        console.print(
+            f"[yellow]派发已暂停等待提权审批:[/yellow] task={ret.task_id} "
+            f"approval_id={ret.approval_id}\n"
+            f"请执行 `/approve {ret.approval_id}` 后 `/resume {ret.task_id}`。\n{ret.summary}"
+        )
+    else:
+        console.print(
+            f"[bold]Task:[/bold] {ret.task_id} | [bold]Status:[/bold] {ret.status} | "
+            f"[bold]Active:[/bold] {ret.active_sec:.1f}s\n{ret.summary}"
+        )
+
+
 async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
     """Terminal REPL driver for `praxis` (no subcommand)."""
     print_startup_banner(engine, console)
@@ -1423,3 +1818,7 @@ async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
             continue
 
         await _run_streaming_turn(engine, console, user_input)
+        if engine.pending_dispatch_plan is not None:
+            pending_plan = engine.pending_dispatch_plan
+            engine.pending_dispatch_plan = None
+            await confirm_and_execute_dispatch_plan(engine, console, pending_plan)

@@ -25,6 +25,7 @@ from praxis.chat import (
 from praxis.config import (
     PraxisConfig,
     approvals_path_for,
+    backends_dir_for,
     config_path_for,
     distill_queue_path_for,
     host_scripts_path_for,
@@ -35,6 +36,7 @@ from praxis.config import (
     resolve_praxis_home,
     roles_dir_for,
     skills_dir_for,
+    spaces_path_for,
     state_path_for,
     telemetry_runs_path_for,
 )
@@ -69,12 +71,20 @@ from praxis.storage.state_store import StateStore, dump_state_yaml
 from praxis.storage.wiki_reader import WikiReader
 from praxis.workers.bottlenecks import analyze_bottlenecks
 from praxis.workers.checkpoints import CheckpointStore
+from praxis.workers.registry import BackendRegistry
 from praxis.workers.runner import WorkerRunner
 from praxis.workers.sandbox import HostGatedSandbox, clean_worktrees, execute_host_cmd_payload
 from praxis.workers.skills import (
     list_available_roles,
     list_available_skills,
     seed_builtin_roles_and_skills,
+)
+from praxis.workers.spaces import load_spaces_config
+from praxis.workers.worktree_ops import (
+    diff_worktree,
+    get_worktree_info,
+    list_worktrees,
+    merge_worktree,
 )
 
 app = typer.Typer(
@@ -84,8 +94,10 @@ app = typer.Typer(
 )
 index_app = typer.Typer(help="Manage disposable derived SQLite FTS5 index.")
 worktree_app = typer.Typer(help="Manage isolated Praxis worker git worktrees.")
+backend_app = typer.Typer(help="Manage registered external worker backends and manifests.")
 app.add_typer(index_app, name="index")
 app.add_typer(worktree_app, name="worktree")
+app.add_typer(backend_app, name="backend")
 
 console = Console()
 
@@ -164,10 +176,14 @@ def _build_approval_queue(
             approval_id=ticket.approval_id,
             duration_sec=payload.duration_sec,
             now=datetime.now(tz),
+            target_skills=payload.target_skills,
         )
         checkpoint_store.mark_resumable(payload.task_id)
+        skills_note = (
+            f" skills={payload.target_skills}" if payload.target_skills else ""
+        )
         return (
-            f"lease={lease.lease_id} cap={lease.capability} "
+            f"lease={lease.lease_id} cap={lease.capability}{skills_note} "
             f"expires={lease.expires_at.isoformat(timespec='seconds')}"
         )
 
@@ -565,6 +581,30 @@ def distill(
                     console.print(
                         f"    - {e.task_id} [{e.backend}] {e.active_sec:.1f}s | {e.summary}"
                     )
+
+        # Periodic version-gated external backend capability verification (0 reprobe if unchanged)
+        registry = BackendRegistry(
+            backends_dir=backends_dir_for(home),
+            backends_config=cfg.workers.backends,
+        )
+        verify_results = registry.verify_all(now=now, force=False)
+        for vr in verify_results:
+            if vr.probe_error:
+                console.print(
+                    f"[yellow]Backend verify warning ({vr.backend}):[/yellow] {vr.probe_error} "
+                    "(previous manifest preserved)"
+                )
+            elif vr.reprobed:
+                console.print(
+                    f"[cyan]Backend manifest updated ({vr.backend}):[/cyan] "
+                    f"v{vr.previous_version or '?'} -> v{vr.current_version or '?'} | "
+                    f"+{len(vr.added_skills)} / -{len(vr.removed_skills)} skills"
+                )
+                if vr.new_high_risk_skills:
+                    console.print(
+                        f"  [bold yellow]New high-risk/unknown skills:[/bold yellow] "
+                        f"{', '.join(vr.new_high_risk_skills)} (default denied by policy)"
+                    )
     except Exception as exc:
         _handle_error(exc)
 
@@ -689,6 +729,11 @@ def _build_worker_runner(
     telemetry_store = TelemetryStore(telemetry_runs_path_for(home))
     lease_store = CapabilityLeaseStore(leases_path_for(home))
     checkpoint_store = CheckpointStore(paused_tasks_path_for(home))
+    backend_registry = BackendRegistry(
+        backends_dir=backends_dir_for(home),
+        backends_config=cfg.workers.backends,
+    )
+    spaces_config = load_spaces_config(spaces_path_for(home))
     resolved_host_sb = (
         host_sandbox
         if host_sandbox is not None
@@ -711,6 +756,8 @@ def _build_worker_runner(
         skills_dir=skills_dir_for(home),
         lease_store=lease_store,
         checkpoint_store=checkpoint_store,
+        backend_registry=backend_registry,
+        spaces_config=spaces_config,
         host_sandbox=resolved_host_sb,
     )
 
@@ -744,10 +791,15 @@ def run_worker(
     backend: Annotated[str, typer.Option("--backend", help="Worker backend name")],
     spec: Annotated[str, typer.Option("--spec", help="Task specification prompt")],
     repo: Annotated[Path | None, typer.Option("--repo", help="Target Git repository path")] = None,
+    space: Annotated[str | None, typer.Option("--space", help="Explicit domain space name")] = None,
     role: Annotated[str | None, typer.Option("--role", help="Optional expert role profile")] = None,
     skill: Annotated[
         list[str] | None,
-        typer.Option("--skill", help="Extra authorized skill name (repeatable)"),
+        typer.Option("--skill", help="Extra authorized Praxis skill name (repeatable)"),
+    ] = None,
+    ext_skill: Annotated[
+        list[str] | None,
+        typer.Option("--ext-skill", help="Requested external worker skill (may trigger JIT)"),
     ] = None,
     tier: Annotated[SizeTier, typer.Option("--tier", help="Estimated size tier (S/M/L)")] = "M",
     sandbox: Annotated[
@@ -771,6 +823,8 @@ def run_worker(
             mode="detached",
             role_profile=role,
             extra_skills=list(skill or []),
+            space=space,
+            requested_external_skills=list(ext_skill or []),
             backend=backend,
             sandbox_profile=sandbox,
             target_repo=repo,
@@ -1013,6 +1067,149 @@ def red_team(
         _handle_error(exc)
 
 
+@worktree_app.command("list")
+def worktree_list() -> None:
+    """List active Praxis worker git worktrees and their change status."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        cp_store = CheckpointStore(paused_tasks_path_for(home))
+        paused = {cp.task_id for cp in cp_store.load_all()}
+        items = list_worktrees(cfg.workers.worktrees_root, paused_task_ids=paused)
+        if not items:
+            console.print("[dim]No active Praxis worktrees found.[/dim]")
+            return
+        table = Table(title="Active Praxis Worktrees")
+        table.add_column("Task ID", style="bold cyan", no_wrap=True)
+        table.add_column("Branch", no_wrap=True)
+        table.add_column("Repo")
+        table.add_column("Files", justify="right")
+        table.add_column("Status", no_wrap=True)
+        for w in items:
+            state_flags: list[str] = []
+            if w.is_paused:
+                state_flags.append("paused")
+            if w.is_dirty:
+                state_flags.append("dirty")
+            if w.ahead_commits > 0:
+                state_flags.append(f"+{w.ahead_commits}c")
+            table.add_row(
+                w.task_id,
+                w.branch_name,
+                str(w.repo_root),
+                str(len(w.changed_files)),
+                ", ".join(state_flags) or "clean",
+            )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@worktree_app.command("diff")
+def worktree_diff(
+    task_id: Annotated[str, typer.Argument(help="Task ID of the isolated worktree")],
+) -> None:
+    """Display full git diff (committed + unstaged + untracked) for a worktree."""
+    try:
+        _, cfg, _, _, _, _ = _build_runtime()
+        console.print(diff_worktree(cfg.workers.worktrees_root, task_id))
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@worktree_app.command("followup")
+def worktree_followup(
+    task_id: Annotated[str, typer.Argument(help="Existing worktree task ID")],
+    spec: Annotated[str, typer.Argument(help="Follow-up revision prompt in same worktree")],
+    backend: Annotated[str | None, typer.Option("--backend", help="Backend override")] = None,
+    role: Annotated[str | None, typer.Option("--role", help="Role override")] = None,
+) -> None:
+    """Run an external worker IN-PLACE on an existing worktree to revise/resolve conflicts."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        info = get_worktree_info(cfg.workers.worktrees_root, task_id)
+        chosen_backend = backend or (
+            sorted(cfg.workers.backends.keys())[0] if cfg.workers.backends else ""
+        )
+        if not chosen_backend:
+            raise ConfigError("No external worker backend configured.")
+        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+        budget = WorkerBudget(
+            est_tier="M",
+            soft_pause_sec=cfg.workers.soft_pause_sec.M,
+            hard_ceiling_usd=cfg.workers.hard_ceiling_usd,
+            hard_ceiling_sec=cfg.workers.hard_ceiling_sec,
+        )
+        inv = WorkerInvocation(
+            task_id=task_id,
+            mode="detached",
+            role_profile=role,
+            backend=chosen_backend,
+            sandbox_profile="worktree_native",
+            target_repo=info.repo_root,
+            spec=spec,
+            budget=budget,
+        )
+        ret = asyncio.run(
+            runner.run(
+                inv,
+                existing_worktree_path=info.worktree_path,
+                append_transcript=True,
+                on_jit_escalate=_make_cli_jit_callback(runner.approval_queue, cfg),
+            )
+        )
+        console.print(
+            f"[bold]Followup Task:[/bold] {ret.task_id} | [bold]Status:[/bold] {ret.status} | "
+            f"[bold]Active:[/bold] {ret.active_sec:.1f}s"
+        )
+        console.print(ret.summary)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@worktree_app.command("merge")
+def worktree_merge_cmd(
+    task_id: Annotated[str, typer.Argument(help="Task ID of worktree to merge into source repo")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip interactive confirmation")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Preflight check only")] = False,
+) -> None:
+    """Preflight and cleanly merge a worktree branch into its source repository."""
+    try:
+        _, cfg, log_store, index_db, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        pre = merge_worktree(
+            cfg.workers.worktrees_root,
+            task_id,
+            log_store=log_store,
+            index_db=index_db,
+            now=now,
+            dry_run=True,
+        )
+        if pre.has_conflicts:
+            console.print(f"[bold red]Conflict detected:[/bold red] {pre.detail}")
+            raise typer.Exit(code=2)
+        if dry_run or "No changes to merge" in pre.detail:
+            console.print(f"[cyan]{pre.detail}[/cyan]")
+            return
+        if not yes:
+            ans = console.input(
+                f"[bold yellow]Merge {pre.branch_name} into {pre.repo_root}? [y/N]: [/bold yellow]"
+            ).strip()
+            if ans.lower() not in ("y", "yes"):
+                console.print("[dim]Merge cancelled.[/dim]")
+                return
+        res = merge_worktree(
+            cfg.workers.worktrees_root,
+            task_id,
+            log_store=log_store,
+            index_db=index_db,
+            now=now,
+            dry_run=False,
+        )
+        console.print(f"[green]Merged:[/green] {res.detail}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
 @worktree_app.command("clean")
 def worktree_clean(
     force: Annotated[
@@ -1034,6 +1231,155 @@ def worktree_clean(
             console.print("[dim]No removable Praxis worktrees found.[/dim]")
             return
         console.print(f"[green]Removed {len(removed)} worktree(s):[/green] {', '.join(removed)}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@backend_app.command("list")
+def backend_list() -> None:
+    """List configured external worker backends and their registration manifests."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        registry = BackendRegistry(
+            backends_dir=backends_dir_for(home),
+            backends_config=cfg.workers.backends,
+        )
+        table = Table(title="External Worker Backends")
+        table.add_column("Backend", style="bold cyan", no_wrap=True)
+        table.add_column("Adapter", no_wrap=True)
+        table.add_column("Version", no_wrap=True)
+        table.add_column("Enforcement", no_wrap=True)
+        table.add_column("Skills", justify="right")
+        table.add_column("Verified At")
+        for name, bcfg in sorted(cfg.workers.backends.items()):
+            m = registry.load_manifest(name)
+            if m is None:
+                table.add_row(name, bcfg.adapter, "-", "[yellow]unregistered[/yellow]", "0", "-")
+            else:
+                table.add_row(
+                    name,
+                    m.adapter,
+                    m.cli_version or "?",
+                    m.enforcement_level,
+                    str(len(m.skills)),
+                    m.verified_at.isoformat(timespec="seconds"),
+                )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@backend_app.command("register")
+def backend_register(
+    name: Annotated[str, typer.Argument(help="Configured external backend name")],
+) -> None:
+    """Probe and persist capability manifest for an external worker backend."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        registry = BackendRegistry(
+            backends_dir=backends_dir_for(home),
+            backends_config=cfg.workers.backends,
+        )
+        manifest = registry.register(name, now=now)
+        console.print(
+            f"[green]Registered backend {manifest.backend!r}[/green] "
+            f"(adapter={manifest.adapter}, version={manifest.cli_version or '?'}, "
+            f"enforcement={manifest.enforcement_level}, skills={len(manifest.skills)}, "
+            f"agents={len(manifest.agents)})"
+        )
+        if manifest.skills:
+            table = Table(title=f"Discovered Skills ({manifest.backend})")
+            table.add_column("Skill", style="bold cyan")
+            table.add_column("Tier", style="yellow")
+            table.add_column("Bundled")
+            table.add_column("Description")
+            for sk in manifest.skills:
+                table.add_row(sk.name, sk.tier, "yes" if sk.bundled else "no", sk.description[:80])
+            console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@backend_app.command("verify")
+def backend_verify(
+    name: Annotated[
+        str | None,
+        typer.Argument(help="Optional backend name (omit to verify all configured backends)"),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Force full capability reprobe even if version unchanged"),
+    ] = False,
+) -> None:
+    """Verify external backend CLI version and refresh capability manifest on change/expiry."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        registry = BackendRegistry(
+            backends_dir=backends_dir_for(home),
+            backends_config=cfg.workers.backends,
+        )
+        results = (
+            [registry.verify(name, now=now, force=force)]
+            if name is not None
+            else registry.verify_all(now=now, force=force)
+        )
+        for vr in results:
+            if vr.probe_error:
+                console.print(
+                    f"[red]Verify failed ({vr.backend}):[/red] {vr.probe_error} "
+                    "(previous manifest preserved)"
+                )
+            elif not vr.reprobed:
+                console.print(
+                    f"[dim]Up to date ({vr.backend}):[/dim] v{vr.current_version or '?'} "
+                    "(skipped full probe)"
+                )
+            else:
+                console.print(
+                    f"[green]Verified & updated ({vr.backend}):[/green] "
+                    f"v{vr.previous_version or '?'} -> v{vr.current_version or '?'} | "
+                    f"added={vr.added_skills} removed={vr.removed_skills}"
+                )
+                if vr.new_high_risk_skills:
+                    console.print(
+                        f"  [yellow]New high-risk/unknown skills:[/yellow] "
+                        f"{', '.join(vr.new_high_risk_skills)}"
+                    )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("spaces")
+def list_spaces_cmd() -> None:
+    """List static domain policies from ~/.praxis/spaces.toml (with conservative default)."""
+    try:
+        home, _, _, _, _, _ = _build_runtime()
+        spaces_cfg = load_spaces_config(spaces_path_for(home))
+        table = Table(title="Configured Domain Spaces (Read-Only Lookup)")
+        table.add_column("Space", style="bold cyan", no_wrap=True)
+        table.add_column("Repo")
+        table.add_column("Allow Tiers", style="green")
+        table.add_column("Deny Globs", style="yellow")
+        table.add_column("Backend")
+        table.add_row(
+            "[default]",
+            "-",
+            ", ".join(spaces_cfg.default.worker_policy.allow_tiers) or "-",
+            ", ".join(spaces_cfg.default.worker_policy.deny_skills) or "-",
+            spaces_cfg.default.default_backend or "auto",
+        )
+        for name, sp in sorted(spaces_cfg.spaces.items()):
+            label = f"{name} (archived)" if sp.archived else name
+            table.add_row(
+                label,
+                str(sp.repo) if sp.repo is not None else "-",
+                ", ".join(sp.worker_policy.allow_tiers) or "-",
+                ", ".join(sp.worker_policy.deny_skills) or "-",
+                sp.default_backend or "auto",
+            )
+        console.print(table)
     except Exception as exc:
         _handle_error(exc)
 
