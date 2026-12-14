@@ -128,6 +128,7 @@ async def run_inhouse_readonly_worker(
     initial_cost_usd: float = 0.0,
     on_soft_pause: SoftPauseCallback | None = None,
     on_jit_escalate: JitEscalateCallback | None = None,
+    caller_tainted: bool = False,
 ) -> tuple[WorkerReturn, bool]:
     """Run an isolated in-house sub-agent whose memory and JIT leases are torn down on exit.
 
@@ -139,6 +140,8 @@ async def run_inhouse_readonly_worker(
     taint = TaintContext()
     if is_web_only:
         taint.mark_tainted(f"web_readonly:{invocation.task_id}")
+    elif caller_tainted:
+        taint.mark_tainted(f"caller_tainted:{invocation.task_id}")
 
     if resolved_skills is None:
         role_spec, skills_list = resolve_worker_role_and_skills(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -164,6 +165,7 @@ class Projector:
         self.log_store = log_store
         self.state_store = state_store
         self.llm_client = llm_client
+        self._lock = asyncio.Lock()
 
     async def _project_single_batch(
         self,
@@ -235,6 +237,20 @@ class Projector:
         return reduce_res, len(llm_res.parsed.skipped_log_ids)
 
     async def project_incremental(
+        self,
+        *,
+        now: datetime,
+        dry_run: bool = False,
+        max_batches: int = 5,
+    ) -> ProjectRunSummary:
+        async with self._lock:
+            return await self._project_incremental_locked(
+                now=now,
+                dry_run=dry_run,
+                max_batches=max_batches,
+            )
+
+    async def _project_incremental_locked(
         self,
         *,
         now: datetime,

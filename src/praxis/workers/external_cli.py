@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import subprocess
@@ -461,7 +462,18 @@ async def run_external_detached(
         timer.pause()
         monitor_task.cancel()
         await asyncio.gather(monitor_task, return_exceptions=True)
-        await pump_task
+        # Ensure external subprocess is terminated on task cancellation/error (prevents hang/orphan)
+        if proc.returncode is None:
+            try:
+                await asyncio.shield(_terminate_gracefully(proc))
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+        try:
+            await asyncio.wait_for(pump_task, timeout=2.0)
+        except (TimeoutError, asyncio.CancelledError):
+            pump_task.cancel()
+            await asyncio.gather(pump_task, return_exceptions=True)
 
     tail = "\n".join(last_lines)
     if stop_reason:

@@ -428,6 +428,11 @@ class WorkerRunner:
                 sandbox_profile=invocation.sandbox_profile,
             )
             inline_skills = should_inline_inhouse_skills(resolved_skills)
+            effective_repo = (
+                existing_worktree_path
+                if existing_worktree_path is not None
+                else invocation.target_repo
+            )
             tool_sandbox = (
                 None
                 if invocation.sandbox_profile == "web_readonly"
@@ -436,7 +441,7 @@ class WorkerRunner:
                     log_store=self.log_store,
                     index_db=self.index_db,
                     now_fn=self._now_fn,
-                    repo_root=invocation.target_repo,
+                    repo_root=effective_repo,
                     authorized_skills=() if inline_skills else resolved_skills,
                 )
             )
@@ -461,6 +466,7 @@ class WorkerRunner:
                 initial_cost_usd=initial_cost_usd,
                 on_soft_pause=on_soft_pause,
                 on_jit_escalate=on_jit_escalate,
+                caller_tainted=caller_tainted,
             )
             return await self._finalize_exit_hook(
                 invocation=invocation,
