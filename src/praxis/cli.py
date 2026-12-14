@@ -7,28 +7,34 @@ import contextlib
 import json
 import subprocess
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.table import Table
 
+from praxis.channels import ChannelRouter, CliChannel, RemoteBridgeChannel
+from praxis.channels.router import resolve_unique_prefix
 from praxis.chat import (
     ChatEngine,
     print_approvals_table,
     print_distill_result,
     print_ticket_detail,
-    run_interactive_chat,
 )
 from praxis.config import (
     PraxisConfig,
     approvals_path_for,
     backends_dir_for,
+    blobs_dir_for,
     config_path_for,
+    decision_boundary_path_for,
+    decisions_path_for,
     distill_queue_path_for,
     host_scripts_path_for,
+    inbox_dir_for,
     leases_path_for,
     load_config,
     paused_tasks_path_for,
@@ -36,9 +42,17 @@ from praxis.config import (
     resolve_praxis_home,
     roles_dir_for,
     skills_dir_for,
+    sources_path_for,
+    sources_state_path_for,
     spaces_path_for,
     state_path_for,
     telemetry_runs_path_for,
+)
+from praxis.decisions import (
+    DecisionBoundaryStore,
+    DecisionExecutor,
+    DecisionRecommender,
+    DecisionStore,
 )
 from praxis.errors import (
     ConfigError,
@@ -70,16 +84,36 @@ from praxis.schemas.approval import (
     SkillPatchActionPayload,
     WikiPatchActionPayload,
 )
-from praxis.schemas.log import HumanNotePayload, LogEvent, TrustLevel, extract_searchable_text
+from praxis.schemas.log import (
+    ExternalEventPayload,
+    HumanNotePayload,
+    LogEvent,
+    TrustLevel,
+    extract_searchable_text,
+)
+from praxis.schemas.signal import (
+    AttachmentRef,
+    Signal,
+    SignalCategory,
+    derive_signal_external_id,
+)
 from praxis.schemas.telemetry import TelemetryStore
 from praxis.schemas.worker import SandboxProfile, SizeTier, WorkerBudget, WorkerInvocation
+from praxis.sources import (
+    SourcePipeline,
+    SourceStateStore,
+    load_sources_config,
+    render_default_sources_toml,
+)
 from praxis.storage.atomic import atomic_write_text
+from praxis.storage.blobs import BlobStore
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
 from praxis.storage.state_store import StateStore, dump_state_yaml
 from praxis.storage.wiki_reader import WikiReader
 from praxis.workers.bottlenecks import analyze_bottlenecks
 from praxis.workers.checkpoints import CheckpointStore
+from praxis.workers.dispatcher import dispatch_plan_to_invocation
 from praxis.workers.registry import BackendRegistry
 from praxis.workers.runner import WorkerRunner
 from praxis.workers.sandbox import HostGatedSandbox, clean_worktrees, execute_host_cmd_payload
@@ -106,10 +140,16 @@ index_app = typer.Typer(help="Manage disposable derived SQLite FTS5 index.")
 worktree_app = typer.Typer(help="Manage isolated Praxis worker git worktrees.")
 backend_app = typer.Typer(help="Manage registered external worker backends and manifests.")
 skill_app = typer.Typer(help="Manage scoped Skills, Curator evolution, pin/lock, and rollback.")
+source_app = typer.Typer(help="Manage pluggable input Sources and sync state.")
+boundary_app = typer.Typer(help="Inspect and tune dynamic DecisionBoundary & focus mode.")
+bridge_app = typer.Typer(help="Run JSONL RemoteBridgeChannel for heterogeneous remote relays.")
 app.add_typer(index_app, name="index")
 app.add_typer(worktree_app, name="worktree")
 app.add_typer(backend_app, name="backend")
 app.add_typer(skill_app, name="skill")
+app.add_typer(source_app, name="source")
+app.add_typer(boundary_app, name="boundary")
+app.add_typer(bridge_app, name="bridge")
 
 console = Console()
 
@@ -276,6 +316,37 @@ def main(ctx: typer.Context) -> None:
             approval_queue=approval_queue,
             host_sandbox=host_sandbox,
         )
+        source_pipeline = SourcePipeline(
+            sources_config=load_sources_config(sources_path_for(home)),
+            state_store=SourceStateStore(sources_state_path_for(home)),
+            log_store=log_store,
+            index_db=index_db,
+            inbox_dir=inbox_dir_for(home),
+            worker_runner=worker_runner,
+            llm_client=llm,
+        )
+        boundary_store = DecisionBoundaryStore(decision_boundary_path_for(home))
+        decision_store = DecisionStore(decisions_path_for(home))
+        decision_recommender = DecisionRecommender(
+            config=cfg,
+            home=home,
+            log_store=log_store,
+            index_db=index_db,
+            wiki_reader=wiki_reader,
+            state_store=state_store,
+            boundary_store=boundary_store,
+            decision_store=decision_store,
+            llm_client=llm,
+            checkpoint_store=CheckpointStore(paused_tasks_path_for(home)),
+        )
+        decision_executor = DecisionExecutor(
+            config=cfg,
+            home=home,
+            log_store=log_store,
+            index_db=index_db,
+            decision_store=decision_store,
+            boundary_store=boundary_store,
+        )
         engine = ChatEngine(
             config=cfg,
             log_store=log_store,
@@ -287,10 +358,16 @@ def main(ctx: typer.Context) -> None:
             approval_queue=approval_queue,
             distiller=distiller,
             skill_curator=skill_curator,
+            source_pipeline=source_pipeline,
+            decision_recommender=decision_recommender,
+            decision_executor=decision_executor,
             worker_runner=worker_runner,
             host_sandbox=host_sandbox,
         )
-        asyncio.run(run_interactive_chat(engine, console))
+        blob_store = BlobStore(blobs_dir_for(home))
+        router = ChannelRouter(engine=engine, blob_store=blob_store, home=home)
+        cli_channel = CliChannel(router=router, console=console, blob_store=blob_store)
+        asyncio.run(cli_channel.run_repl())
     except Exception as exc:
         _handle_error(exc)
 
@@ -341,6 +418,16 @@ def init(
         skills_dir = skills_dir_for(home)
         seed_builtin_roles_and_skills(roles_dir, skills_dir)
         console.print(f"[green]Initialized roles & skills:[/green] {roles_dir} | {skills_dir}")
+
+        sources_file = sources_path_for(home)
+        if not sources_file.exists():
+            atomic_write_text(sources_file, render_default_sources_toml())
+            console.print(f"[green]Created sources template:[/green] {sources_file}")
+        inbox_dir = inbox_dir_for(home)
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        blobs_dir = blobs_dir_for(home)
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        console.print(f"[green]Initialized inbox & blobs:[/green] {inbox_dir} | {blobs_dir}")
     except Exception as exc:
         _handle_error(exc)
 
@@ -1783,6 +1870,782 @@ def skill_rollback(
         console.print(
             f"[green]Rolled back {entry_id}[/green] -> new ledger={rb.entry_id} "
             f"(restored: {', '.join(rb.affected_paths)})"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@source_app.command("list")
+def source_list() -> None:
+    """List configured input Sources from ~/.praxis/sources.toml and their sync cursors."""
+    try:
+        home = resolve_praxis_home()
+        cfg = load_sources_config(sources_path_for(home))
+        st_store = SourceStateStore(sources_state_path_for(home))
+        state = st_store.load_all()
+        if not cfg.sources:
+            console.print("[dim]No sources configured in ~/.praxis/sources.toml.[/dim]")
+            return
+        table = Table(title="Configured Input Sources")
+        table.add_column("Source", style="bold cyan", no_wrap=True)
+        table.add_column("Adapter", no_wrap=True)
+        table.add_column("Enabled", no_wrap=True)
+        table.add_column("Trust", style="yellow", no_wrap=True)
+        table.add_column("Default", no_wrap=True)
+        table.add_column("Last Sync")
+        table.add_column("Status")
+        for sid, scfg in sorted(cfg.sources.items()):
+            cst = state.sources.get(sid)
+            last_ts = (
+                cst.last_sync_at.isoformat(timespec="seconds")
+                if cst and cst.last_sync_at
+                else "-"
+            )
+            err = (
+                f"[red]{escape_markup(cst.last_error[:60])}[/red]"
+                if (cst and cst.last_error)
+                else "ok"
+            )
+            table.add_row(
+                escape_markup(sid),
+                scfg.adapter,
+                "yes" if scfg.enabled else "no",
+                scfg.trust,
+                scfg.default_action,
+                last_ts,
+                err,
+            )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("sync")
+def sync_sources(
+    source_id: Annotated[
+        str | None,
+        typer.Argument(help="Optional single source_id to sync (omit to sync all + inbox)"),
+    ] = None,
+    no_recommend: Annotated[
+        bool,
+        typer.Option("--no-recommend", help="Skip automatic proactive DecisionRecommender pass"),
+    ] = False,
+) -> None:
+    """Consume ~/.praxis/inbox/, pull configured Sources, and run proactive recommendation."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        llm = LLMClient(cfg.llm.default)
+        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+        pipeline = SourcePipeline(
+            sources_config=load_sources_config(sources_path_for(home)),
+            state_store=SourceStateStore(sources_state_path_for(home)),
+            log_store=log_store,
+            index_db=index_db,
+            inbox_dir=inbox_dir_for(home),
+            worker_runner=runner,
+            llm_client=llm,
+        )
+        report = asyncio.run(pipeline.sync_all(now=now, source_id=source_id))
+        console.print(
+            f"[green]Sync complete:[/green] inbox={report.inbox_processed} "
+            f"(failed={report.inbox_failed}) | evaluate={report.total_evaluated} "
+            f"log_only={report.total_logged_only} dropped={report.total_dropped} "
+            f"dup={report.total_duplicates}"
+        )
+        for s in report.source_summaries:
+            if s.error:
+                console.print(
+                    f"  [yellow]{escape_markup(s.source_id)} ({s.adapter}):[/yellow] "
+                    f"{escape_markup(s.error)}"
+                )
+            else:
+                console.print(
+                    f"  - {escape_markup(s.source_id)} [{s.adapter}]: fetched={s.fetched} "
+                    f"eval={s.evaluated} log={s.logged_only} drop={s.dropped} dup={s.duplicates}"
+                )
+        if not no_recommend:
+            bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
+            dstore = DecisionStore(decisions_path_for(home))
+            recommender = DecisionRecommender(
+                config=cfg,
+                home=home,
+                log_store=log_store,
+                index_db=index_db,
+                wiki_reader=wiki_reader,
+                state_store=state_store,
+                boundary_store=bstore,
+                decision_store=dstore,
+                llm_client=llm,
+                checkpoint_store=CheckpointStore(paused_tasks_path_for(home)),
+            )
+            try:
+                rec = asyncio.run(recommender.recommend(now=now))
+                if rec.cards_created:
+                    console.print(
+                        f"\n[bold magenta]Proactive Decisions Generated "
+                        f"({len(rec.cards_created)}):[/bold magenta]"
+                    )
+                    for c in rec.cards_created:
+                        taint_s = " [bold red][TAINTED][/bold red]" if c.tainted else ""
+                        console.print(
+                            f"  - [cyan]{c.decision_id[-6:]}[/cyan]{taint_s} "
+                            f"[bold]{escape_markup(c.title)}[/bold] — {escape_markup(c.why_now)}"
+                        )
+                    console.print("[dim]Run `praxis decisions` to inspect & decide.[/dim]")
+            except Exception as exc:
+                console.print(
+                    f"[yellow]Post-sync recommendation skipped: {escape_markup(str(exc))}[/yellow]"
+                )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("ingest")
+def ingest_signal_cmd(
+    source: Annotated[str, typer.Option("--source", help="Source ID (from sources.toml or new)")],
+    title: Annotated[str | None, typer.Option("--title", help="Signal title")] = None,
+    summary: Annotated[str | None, typer.Option("--summary", help="Signal summary text")] = None,
+    category: Annotated[SignalCategory, typer.Option("--category", help="Signal category")] = (
+        "custom"
+    ),
+    external_id: Annotated[str | None, typer.Option("--external-id")] = None,
+    url: Annotated[str | None, typer.Option("--url", help="Optional source URL/ref")] = None,
+    metric: Annotated[
+        list[str] | None,
+        typer.Option("--metric", help="Numeric metric key=value (repeatable)"),
+    ] = None,
+    tag: Annotated[list[str] | None, typer.Option("--tag", help="Tag (repeatable)")] = None,
+    attach: Annotated[
+        list[Path] | None,
+        typer.Option("--attach", help="Local file/image/audio attachment (repeatable)"),
+    ] = None,
+    file: Annotated[
+        Path | None,
+        typer.Option("--file", help="Ingest raw text or Signal JSON file"),
+    ] = None,
+) -> None:
+    """Push-ingest a normalized Signal (or raw file) through SourcePipeline."""
+    try:
+        home, cfg, log_store, index_db, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        llm = LLMClient(cfg.llm.default)
+        pipeline = SourcePipeline(
+            sources_config=load_sources_config(sources_path_for(home)),
+            state_store=SourceStateStore(sources_state_path_for(home)),
+            log_store=log_store,
+            index_db=index_db,
+            inbox_dir=inbox_dir_for(home),
+            llm_client=llm,
+        )
+        blob_store = BlobStore(blobs_dir_for(home))
+        att_refs: list[AttachmentRef] = []
+        for ap in attach or []:
+            att_refs.append(blob_store.store_file(ap, now=now))
+
+        if file is not None:
+            resolved_file = file.expanduser().resolve()
+            if not resolved_file.is_file():
+                raise ConfigError(f"Ingest file not found: {resolved_file}")
+            raw_content = resolved_file.read_text(encoding="utf-8-sig")
+            if resolved_file.suffix.lower() == ".json":
+                batch = pipeline.ingest_json_payload(
+                    raw_content,
+                    default_source_id=source,
+                    now=now,
+                    extra_attachments=att_refs,
+                    enforce_source_id=True,
+                )
+                for item_res in batch:
+                    console.print(
+                        f"[green]Ingested:[/green] source={escape_markup(item_res.source_id)} "
+                        f"action={item_res.action} event_id={item_res.event_id or '-'}"
+                    )
+                return
+            res = asyncio.run(
+                pipeline.ingest_raw_text(
+                    raw_content,
+                    source_id=source,
+                    now=now,
+                    attachments=att_refs,
+                    from_push=True,
+                )
+            )
+        else:
+            clean_summary = (summary or title or "").strip()
+            if not clean_summary:
+                raise ConfigError("Provide --summary, --title, or --file.")
+            clean_title = (title or clean_summary[:120]).strip()
+            metrics: dict[str, float] = {}
+            for item in metric or []:
+                if "=" not in item:
+                    raise ConfigError(f"Invalid --metric {item!r}: expected key=value.")
+                mk, mv = item.split("=", 1)
+                metrics[mk.strip()] = float(mv.strip())
+            ext = external_id or derive_signal_external_id(source, now, clean_title, clean_summary)
+            sig = Signal(
+                source_id=source,
+                external_id=ext,
+                ts=now,
+                trust="external_untrusted",
+                category=category,
+                title=clean_title[:200],
+                summary=clean_summary[:8_000],
+                url_or_ref=url,
+                tags=list(tag or []),
+                attachments=att_refs,
+                metrics=metrics,
+            )
+            res = pipeline.ingest_signal(sig, now=now, from_push=True)
+
+        console.print(
+            f"[green]Ingested:[/green] source={escape_markup(res.source_id)} "
+            f"action={res.action} event_id={res.event_id or '-'}"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("signals")
+def query_signals_cmd(
+    source: Annotated[str | None, typer.Option("--source", help="Filter by source_id")] = None,
+    category: Annotated[str | None, typer.Option("--category", help="Filter by category")] = None,
+    only_eval: Annotated[
+        bool,
+        typer.Option("--only-eval", help="Only show route_action=evaluate signals"),
+    ] = False,
+    days: Annotated[int, typer.Option("--days", min=1)] = 7,
+    query: Annotated[str | None, typer.Option("--query", help="Full-text filter")] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=200)] = 25,
+) -> None:
+    """Query normalized Signals across all Sources using the unified filter surface."""
+    try:
+        _, cfg, log_store, index_db, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        route_f: Literal["evaluate"] | None = "evaluate" if only_eval else None
+        events = index_db.query_signals(
+            log_store=log_store,
+            source_id=source,
+            category=category,
+            route_action=route_f,
+            query=query,
+            since=now - timedelta(days=days),
+            limit=limit,
+        )
+        if not events:
+            console.print("[dim]No matching normalized signals found.[/dim]")
+            return
+        table = Table(title=f"Normalized Signals (last {days}d)")
+        table.add_column("Time", no_wrap=True)
+        table.add_column("Source", style="cyan", no_wrap=True)
+        table.add_column("Route", style="yellow", no_wrap=True)
+        table.add_column("Trust", no_wrap=True)
+        table.add_column("Summary")
+        for ev in events:
+            p = ev.payload
+            if isinstance(p, ExternalEventPayload):
+                trust_short = "ext" if ev.trust == "external_untrusted" else ev.trust
+                cat_label = escape_markup(p.category or "-")
+                summary_text = escape_markup((p.title or p.summary)[:90])
+                table.add_row(
+                    ev.ts.strftime("%m-%d %H:%M"),
+                    escape_markup(p.source_id or p.origin),
+                    p.route_action or "-",
+                    trust_short,
+                    f"[{cat_label}] {summary_text}",
+                )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("decisions")
+def decisions_cmd(
+    run: Annotated[
+        bool,
+        typer.Option("--run", help="Run cross-source Necessary x Useful recommendation now"),
+    ] = False,
+) -> None:
+    """List pending proactive DecisionCards (or run recommendation pass with --run)."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
+        dstore = DecisionStore(decisions_path_for(home))
+        if run:
+            llm = LLMClient(cfg.llm.default)
+            recommender = DecisionRecommender(
+                config=cfg,
+                home=home,
+                log_store=log_store,
+                index_db=index_db,
+                wiki_reader=wiki_reader,
+                state_store=state_store,
+                boundary_store=bstore,
+                decision_store=dstore,
+                llm_client=llm,
+                checkpoint_store=CheckpointStore(paused_tasks_path_for(home)),
+            )
+            rec = asyncio.run(recommender.recommend(now=now))
+            if rec.skipped_reason:
+                console.print(f"[dim]{escape_markup(rec.skipped_reason)}[/dim]")
+            for w in rec.warnings:
+                console.print(f"[yellow]Warning:[/yellow] {escape_markup(w)}")
+
+        cards = dstore.list_pending(now=now)
+        if not cards:
+            console.print("[dim]No pending proactive DecisionCards.[/dim]")
+            return
+        for c in cards:
+            taint_str = " [bold red][TAINTED][/bold red]" if c.tainted else ""
+            console.print(
+                f"\n[bold cyan]{c.decision_id}[/bold cyan]{taint_str} "
+                f"[bold]{escape_markup(c.title)}[/bold] ({c.necessity_trigger}, {c.urgency})"
+            )
+            console.print(f"  Why now: {escape_markup(c.why_now)}")
+            console.print(f"  Cost of inaction: {escape_markup(c.cost_of_inaction)}")
+            for opt in c.options:
+                star = " *" if opt.recommended else ""
+                console.print(
+                    f"  \\[{escape_markup(opt.key)}]{star} {escape_markup(opt.label)} — "
+                    f"{escape_markup(opt.consequence)}"
+                )
+            console.print(
+                f"  [dim]Run `praxis decide {c.decision_id} <A|B|defer|dismiss|mute>`[/dim]"
+            )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("decide")
+def decide_cmd(
+    decision_id: Annotated[
+        str,
+        typer.Argument(help="ULID (or unique prefix) of pending DecisionCard"),
+    ],
+    choice: Annotated[str, typer.Argument(help="Option key (A/B/C) or defer/dismiss/mute")],
+    note: Annotated[str | None, typer.Option("--note", help="Optional decision rationale")] = None,
+) -> None:
+    """Resolve a pending DecisionCard deterministically and update DecisionBoundary."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
+        dstore = DecisionStore(decisions_path_for(home))
+        all_cards = dstore.load_all()
+        pending_ids = [c.decision_id for c in all_cards if c.status == "pending"]
+        try:
+            resolved_did = resolve_unique_prefix(decision_id, pending_ids, label="Decision ID")
+        except ValueError:
+            resolved_did = resolve_unique_prefix(
+                decision_id,
+                [c.decision_id for c in all_cards],
+                label="Decision ID",
+            )
+        executor = DecisionExecutor(
+            config=cfg,
+            home=home,
+            log_store=log_store,
+            index_db=index_db,
+            decision_store=dstore,
+            boundary_store=bstore,
+        )
+        res = executor.respond(
+            resolved_did,
+            choice,
+            now=now,
+            note=note,
+            spaces_cfg=load_spaces_config(spaces_path_for(home)),
+            backend_registry=BackendRegistry(
+                backends_dir=backends_dir_for(home),
+                backends_config=cfg.workers.backends,
+            ),
+            commit_dispatch=False,
+        )
+        if res.dispatch_plan is not None:
+            plan = res.dispatch_plan
+            console.print(
+                f"[bold]DispatchPlan[/bold] backend={escape_markup(plan.backend)} "
+                f"space={escape_markup(plan.target_space or 'default')} "
+                f"role={escape_markup(plan.role_profile)} "
+                f"repo={escape_markup(str(plan.target_repo)) if plan.target_repo else '(none)'}\n"
+                f"  Spec: {escape_markup(plan.spec[:240])}"
+            )
+            if plan.elevation_required_skills:
+                console.print(
+                    f"  [bold yellow]Elevation Needed:[/bold yellow] "
+                    f"{escape_markup(', '.join(plan.elevation_required_skills))}"
+                )
+            if plan.advisory_fail_closed_reason:
+                console.print(
+                    f"  [bold red]Fail-Closed:[/bold red] "
+                    f"{escape_markup(plan.advisory_fail_closed_reason)}"
+                )
+            if res.card.tainted or plan.tainted_web_capability:
+                console.print(
+                    "  [bold red][TAINTED][/bold red] Decision influenced by external input."
+                )
+            try:
+                ans = console.input("[bold yellow]Confirm dispatch? [y/N]: [/bold yellow]").strip()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans.lower() not in ("y", "yes"):
+                console.print("[dim]Dispatch cancelled; decision remains pending.[/dim]")
+                return
+            runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+            inv = dispatch_plan_to_invocation(plan, task_id=new_ulid(now), config=cfg)
+            ret = asyncio.run(
+                runner.run(
+                    inv,
+                    on_jit_escalate=_make_cli_jit_callback(runner.approval_queue, cfg),
+                    caller_tainted=res.card.tainted,
+                )
+            )
+            if ret.status in ("failed", "aborted_loop"):
+                console.print(
+                    f"[red]Dispatch failed ({ret.status}); decision remains pending:[/red]\n"
+                    f"{escape_markup(ret.summary)}"
+                )
+                raise typer.Exit(code=2)
+            executor.commit_accepted(
+                resolved_did,
+                choice,
+                now=now,
+                note=note,
+                detail=f"Dispatched task={ret.task_id} ({ret.status})",
+            )
+            console.print(
+                f"[green]Dispatched:[/green] task={ret.task_id} status={ret.status} "
+                f"active={ret.active_sec:.1f}s\n{escape_markup(ret.summary)}"
+            )
+            return
+
+        if res.merge_task_id is not None:
+            console.print(
+                f"[bold]Merge Preflight OK[/bold] task={res.merge_task_id}\n"
+                f"  Detail: {escape_markup(res.merge_detail or res.detail)}"
+            )
+            if res.card.tainted:
+                console.print(
+                    "  [bold red][TAINTED][/bold red] Decision influenced by external input."
+                )
+            try:
+                ans = console.input("[bold yellow]Confirm merge? [y/N]: [/bold yellow]").strip()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans.lower() not in ("y", "yes"):
+                console.print("[dim]Merge cancelled; decision remains pending.[/dim]")
+                return
+            merged = merge_worktree(
+                cfg.workers.worktrees_root,
+                res.merge_task_id,
+                log_store=log_store,
+                index_db=index_db,
+                now=now,
+                dry_run=False,
+            )
+            if merged.has_conflicts:
+                console.print(
+                    f"[bold red]Merge conflict:[/bold red] {escape_markup(merged.detail)}"
+                )
+                raise typer.Exit(code=2)
+            executor.commit_accepted(
+                resolved_did,
+                choice,
+                now=now,
+                note=note,
+                detail=f"Merged {res.merge_task_id}: {merged.detail}",
+            )
+            console.print(f"[green]Merged:[/green] {escape_markup(merged.detail)}")
+            return
+
+        if res.followup_task_id is not None:
+            info = get_worktree_info(cfg.workers.worktrees_root, res.followup_task_id)
+            console.print(
+                f"[bold]Worker Followup[/bold] task={info.task_id} ({info.branch_name})\n"
+                f"  Spec: {escape_markup((res.followup_spec or '')[:240])}"
+            )
+            if res.card.tainted:
+                console.print(
+                    "  [bold red][TAINTED][/bold red] Decision influenced by external input."
+                )
+            try:
+                ans = console.input("[bold yellow]Confirm followup? [y/N]: [/bold yellow]").strip()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans.lower() not in ("y", "yes"):
+                console.print("[dim]Followup cancelled; decision remains pending.[/dim]")
+                return
+            runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+            chosen_backend = ""
+            if runner.checkpoint_store is not None:
+                for cp in runner.checkpoint_store.load_all():
+                    if cp.task_id == info.task_id and cp.invocation.backend:
+                        chosen_backend = cp.invocation.backend
+                        break
+            if not chosen_backend:
+                for entry in reversed(
+                    runner.telemetry_store.read_range(since=now - timedelta(days=30))
+                ):
+                    if entry.task_id == info.task_id and entry.backend:
+                        chosen_backend = entry.backend
+                        break
+            if not chosen_backend:
+                backends = sorted(cfg.workers.backends.keys())
+                chosen_backend = backends[0] if backends else "inhouse_subagent"
+            is_inhouse = chosen_backend == "inhouse_subagent"
+            inv = WorkerInvocation(
+                task_id=info.task_id,
+                mode="detached",
+                backend=chosen_backend,
+                sandbox_profile="tool_readonly" if is_inhouse else "worktree_native",
+                target_repo=info.worktree_path if is_inhouse else info.repo_root,
+                spec=res.followup_spec or "Continue task.",
+                budget=WorkerBudget(
+                    est_tier="M",
+                    soft_pause_sec=cfg.workers.soft_pause_sec.M,
+                    hard_ceiling_usd=cfg.workers.hard_ceiling_usd,
+                    hard_ceiling_sec=cfg.workers.hard_ceiling_sec,
+                ),
+            )
+            ret = asyncio.run(
+                runner.run(
+                    inv,
+                    existing_worktree_path=info.worktree_path,
+                    append_transcript=True,
+                    on_jit_escalate=_make_cli_jit_callback(runner.approval_queue, cfg),
+                    caller_tainted=res.card.tainted,
+                )
+            )
+            if ret.status in ("failed", "aborted_loop"):
+                console.print(
+                    f"[red]Followup failed ({ret.status}); decision remains pending:[/red]\n"
+                    f"{escape_markup(ret.summary)}"
+                )
+                raise typer.Exit(code=2)
+            executor.commit_accepted(
+                resolved_did,
+                choice,
+                now=now,
+                note=note,
+                detail=f"Followup executed on {info.task_id} ({ret.status})",
+            )
+            console.print(
+                f"[green]Followup done:[/green] task={ret.task_id} status={ret.status}\n"
+                f"{escape_markup(ret.summary)}"
+            )
+            return
+
+        console.print(f"[green]{res.outcome}:[/green] {escape_markup(res.detail)}")
+        if res.outcome == "executed":
+            chosen_key = (res.card.chosen_option or "").upper()
+            chosen_opt = next(
+                (o for o in res.card.options if o.key.upper() == chosen_key),
+                None,
+            )
+            if chosen_opt is not None and chosen_opt.action_kind == "update_l1":
+                try:
+                    llm = LLMClient(cfg.llm.default)
+                    asyncio.run(
+                        Projector(cfg, log_store, state_store, llm).project_incremental(
+                            now=now,
+                            dry_run=False,
+                        )
+                    )
+                except Exception as exc:
+                    console.print(
+                        f"[yellow]Decision recorded in WAL; L1 projection skipped: "
+                        f"{escape_markup(str(exc))}[/yellow]"
+                    )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@boundary_app.command("list")
+def boundary_list() -> None:
+    """Inspect dynamic DecisionBoundary focus mode, muted patterns, and acceptance stats."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
+        st = bstore.load()
+        focus_active = bstore.is_focus_active(now=now)
+        console.print(
+            f"[bold cyan]Focus Mode:[/bold cyan] {'ON' if focus_active else 'OFF'} | "
+            f"[bold]Max Cards/Batch:[/bold] {st.max_cards_per_batch} | "
+            f"[bold]Auto-Mute After:[/bold] {st.auto_mute_after_dismissals} dismissals | "
+            f"[bold]Signal Cursor:[/bold] {st.last_evaluated_event_id or '-'}"
+        )
+        if not st.rules:
+            console.print("[dim]No learned boundary rules yet.[/dim]")
+            return
+        table = Table(title="Dynamic Decision Boundary Rules")
+        table.add_column("Pattern", style="cyan")
+        table.add_column("Accepted", justify="right")
+        table.add_column("Dismissed", justify="right")
+        table.add_column("Muted", style="yellow")
+        table.add_column("Reason")
+        for pk, rule in sorted(st.rules.items()):
+            table.add_row(
+                escape_markup(pk),
+                str(rule.accepted_count),
+                str(rule.dismissed_count),
+                "YES" if rule.muted else "no",
+                escape_markup(rule.muted_reason or "-"),
+            )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@boundary_app.command("unmute")
+def boundary_unmute(
+    pattern_key: Annotated[str, typer.Argument(help="Pattern key to unmute (e.g. github:mail)")],
+) -> None:
+    """Unmute a previously muted recommendation pattern."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
+        if not bstore.unmute(pattern_key, now=now):
+            console.print(
+                f"[yellow]Pattern not found in boundary rules:[/yellow] "
+                f"{escape_markup(pattern_key)}"
+            )
+            return
+        console.print(f"[green]Unmuted pattern:[/green] {escape_markup(pattern_key)}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@boundary_app.command("focus")
+def boundary_focus(
+    mode: Annotated[str, typer.Argument(help="'on' or 'off'")],
+    minutes: Annotated[
+        int | None,
+        typer.Option("--minutes", min=1, max=1440, help="Optional duration in minutes"),
+    ] = None,
+) -> None:
+    """Toggle attention-firewall focus mode (silences non-urgent proactive recommendations)."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        now = datetime.now(cfg.timezone.zoneinfo())
+        low = mode.strip().lower()
+        if low not in ("on", "off"):
+            raise ConfigError("Expected 'on' or 'off'.")
+        bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
+        st = bstore.set_focus_mode(low == "on", now=now, duration_minutes=minutes)
+        until_note = (
+            f" until {st.focus_until.isoformat(timespec='minutes')}"
+            if st.focus_until
+            else ""
+        )
+        console.print(
+            f"[green]Focus mode {'ON' if st.focus_mode else 'OFF'}[/green]{until_note}"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@bridge_app.command("run")
+def bridge_run_cmd(
+    inbox_jsonl: Annotated[Path, typer.Argument(help="Inbound JSONL file from remote bridge")],
+    outbox_jsonl: Annotated[Path, typer.Argument(help="Outbound JSONL file for sanitized replies")],
+    owner: Annotated[
+        list[str],
+        typer.Option("--owner", help="Authorized owner sender_id (repeatable whitelist)"),
+    ],
+    channel_id: Annotated[
+        str,
+        typer.Option("--channel-id", help="Logical remote channel_id"),
+    ] = "mobile_bridge",
+    consume: Annotated[
+        bool,
+        typer.Option("--consume", help="Truncate inbox_jsonl after atomic outbox write"),
+    ] = False,
+) -> None:
+    """Process an inbound remote JSONL batch through ChannelRouter with remote_relayed guards."""
+    try:
+        home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        llm = LLMClient(cfg.llm.default)
+        projector = Projector(cfg, log_store, state_store, llm)
+        approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        host_sandbox = HostGatedSandbox(
+            host_scripts_path=host_scripts_path_for(home),
+            approval_queue=approval_queue,
+        )
+        worker_runner = _build_worker_runner(
+            home,
+            cfg,
+            log_store,
+            index_db,
+            wiki_reader,
+            state_store,
+            approval_queue=approval_queue,
+            host_sandbox=host_sandbox,
+        )
+        source_pipeline = SourcePipeline(
+            sources_config=load_sources_config(sources_path_for(home)),
+            state_store=SourceStateStore(sources_state_path_for(home)),
+            log_store=log_store,
+            index_db=index_db,
+            inbox_dir=inbox_dir_for(home),
+            worker_runner=worker_runner,
+            llm_client=llm,
+        )
+        bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
+        dstore = DecisionStore(decisions_path_for(home))
+        engine = ChatEngine(
+            config=cfg,
+            log_store=log_store,
+            index_db=index_db,
+            wiki_reader=wiki_reader,
+            state_store=state_store,
+            llm_client=llm,
+            projector=projector,
+            approval_queue=approval_queue,
+            source_pipeline=source_pipeline,
+            decision_recommender=DecisionRecommender(
+                config=cfg,
+                home=home,
+                log_store=log_store,
+                index_db=index_db,
+                wiki_reader=wiki_reader,
+                state_store=state_store,
+                boundary_store=bstore,
+                decision_store=dstore,
+                llm_client=llm,
+                checkpoint_store=CheckpointStore(paused_tasks_path_for(home)),
+            ),
+            decision_executor=DecisionExecutor(
+                config=cfg,
+                home=home,
+                log_store=log_store,
+                index_db=index_db,
+                decision_store=dstore,
+                boundary_store=bstore,
+            ),
+            worker_runner=worker_runner,
+            host_sandbox=host_sandbox,
+        )
+        blob_store = BlobStore(blobs_dir_for(home))
+        router = ChannelRouter(engine=engine, blob_store=blob_store, home=home)
+        bridge = RemoteBridgeChannel(
+            router=router,
+            channel_id=channel_id,
+            allowed_owner_ids=owner,
+            remote_allow_host_cmd=False,
+        )
+        count = asyncio.run(
+            bridge.process_jsonl_file(
+                inbox_jsonl.expanduser().resolve(),
+                outbox_jsonl.expanduser().resolve(),
+                consume_inbox=consume,
+            )
+        )
+        console.print(
+            f"[green]Bridge processed {count} frame(s)[/green] "
+            f"-> {escape_markup(str(outbox_jsonl))}"
         )
     except Exception as exc:
         _handle_error(exc)

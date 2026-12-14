@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import json
-import sys
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.status import Status
 from rich.table import Table
 
 from praxis.config import PraxisConfig
+from praxis.decisions import DecisionExecutor, DecisionRecommender
 from praxis.errors import PathTraversalError, PraxisError, SensitiveDataBlockedError
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext
@@ -27,11 +28,18 @@ from praxis.memory.projector import Projector
 from praxis.memory.skill_curator import SkillCurator
 from praxis.schemas.approval import ApprovalTicket
 from praxis.schemas.backend_manifest import DispatchPlan
-from praxis.schemas.log import ULID_RE, EpochDigestPayload, LogEvent, TrustLevel
+from praxis.schemas.log import (
+    ULID_RE,
+    EpochDigestPayload,
+    ExternalEventPayload,
+    LogEvent,
+    TrustLevel,
+)
 from praxis.schemas.worker import SizeTier, WorkerBudget, WorkerInvocation
+from praxis.sources.pipeline import SourcePipeline
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
-from praxis.storage.path_guard import is_sensitive_host_path
+from praxis.storage.path_guard import validate_worker_repo_path
 from praxis.storage.state_store import StateStore
 from praxis.storage.wiki_reader import WikiReader
 from praxis.workers.bottlenecks import analyze_bottlenecks
@@ -109,6 +117,62 @@ READ_ONLY_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_signals",
+            "description": (
+                "按统一口径只读查询与过滤已采集整理入库的外部/本地结构化信号"
+                "（支持按 source_id、category、only_eval、query、days 组合筛选）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_id": {"type": "string", "description": "可选：来源 ID"},
+                    "category": {"type": "string", "description": "可选：类别（如 health/mail）"},
+                    "only_eval": {
+                        "type": "boolean",
+                        "description": "可选：仅查看高优 evaluate 信号",
+                        "default": False,
+                    },
+                    "query": {"type": "string", "description": "可选：全文关键词"},
+                    "days": {
+                        "type": "integer",
+                        "description": "可选：最近天数，默认 7",
+                        "default": 7,
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "最多返回条数，默认 15",
+                        "default": 15,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_praxis_state",
+            "description": (
+                "只读查看当前实时的待拍板主动决策卡（DecisionCard 含选项与动作参数）、"
+                "待审票据摘要、活跃 Worker worktree 列表与专注免打扰状态。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": ["all", "decisions", "approvals", "worktrees"],
+                        "description": "可选：只查看指定板块，默认 all",
+                        "default": "all",
+                    },
+                },
                 "additionalProperties": False,
             },
         },
@@ -239,6 +303,9 @@ class ChatEngine:
         approval_queue: ApprovalQueue | None = None,
         distiller: Distiller | None = None,
         skill_curator: SkillCurator | None = None,
+        source_pipeline: SourcePipeline | None = None,
+        decision_recommender: DecisionRecommender | None = None,
+        decision_executor: DecisionExecutor | None = None,
         worker_runner: WorkerRunner | None = None,
         host_sandbox: HostGatedSandbox | None = None,
         now_fn: Callable[[], datetime] | None = None,
@@ -253,6 +320,9 @@ class ChatEngine:
         self.approval_queue = approval_queue
         self.distiller = distiller
         self.skill_curator = skill_curator
+        self.source_pipeline = source_pipeline
+        self.decision_recommender = decision_recommender
+        self.decision_executor = decision_executor
         self.worker_runner = worker_runner
         self.host_sandbox = host_sandbox
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
@@ -417,6 +487,132 @@ class ChatEngine:
             ]
             return "\n".join(lines)
 
+        if name == "query_signals":
+            try:
+                days = max(1, min(3650, int(args.get("days", 7) or 7)))
+                limit = max(1, min(50, int(args.get("limit", 15) or 15)))
+            except (TypeError, ValueError) as exc:
+                return f"[Tool Error] Invalid days/limit parameter: {exc}"
+            sid = str(args.get("source_id") or "").strip() or None
+            cat = str(args.get("category") or "").strip() or None
+            q_str = str(args.get("query") or "").strip() or None
+            raw_eval = args.get("only_eval", False)
+            only_eval = (
+                raw_eval.strip().lower() in ("true", "1", "yes")
+                if isinstance(raw_eval, str)
+                else bool(raw_eval)
+            )
+            route_f: Literal["evaluate"] | None = "evaluate" if only_eval else None
+            since_dt = self.now() - timedelta(days=days)
+            events = self.index_db.query_signals(
+                log_store=self.log_store,
+                source_id=sid,
+                category=cat,
+                route_action=route_f,
+                query=q_str,
+                since=since_dt,
+                limit=limit,
+            )
+            if not events:
+                return "No matching normalized Signals found."
+            out_lines: list[str] = []
+            for ev in events:
+                self.taint.observe_trust(ev.trust, f"query_signals:{ev.id}")
+                p = ev.payload
+                if isinstance(p, ExternalEventPayload):
+                    m_str = f" metrics={p.metrics}" if p.metrics else ""
+                    out_lines.append(
+                        f"- [{ev.id} | {ev.ts.isoformat(timespec='seconds')} | "
+                        f"src={p.source_id or p.origin} | cat={p.category or '-'} | "
+                        f"route={p.route_action or '-'} | trust={ev.trust}]{m_str} "
+                        f"{p.title or ''}: {p.summary}"
+                    )
+            return "\n".join(out_lines)
+
+        if name == "inspect_praxis_state":
+            section = str(args.get("section") or "all").strip().lower()
+            now = self.now()
+            redact = self.log_store.redact_text
+            blocks: list[str] = []
+
+            def _safe_args(raw: dict[str, Any]) -> dict[str, Any]:
+                out_a: dict[str, Any] = {}
+                for k, v in raw.items():
+                    if isinstance(v, str) and k.lower() in ("repo", "target_repo", "cwd", "path"):
+                        out_a[k] = f"<repo:{redact(Path(v).name or 'repo')}>"
+                    elif isinstance(v, str):
+                        out_a[k] = redact(v)[:200]
+                    else:
+                        out_a[k] = v
+                return out_a
+
+            if section in ("all", "decisions"):
+                if self.decision_recommender is None:
+                    blocks.append("## Pending Decisions\n(DecisionRecommender not attached)")
+                else:
+                    focus_on = self.decision_recommender.boundary_store.is_focus_active(now=now)
+                    cards = self.decision_recommender.decision_store.list_pending(now=now)
+                    d_lines = [
+                        f"## Pending Decisions (count={len(cards)}, "
+                        f"focus_mode={'ON' if focus_on else 'OFF'})"
+                    ]
+                    for card in cards[:10]:
+                        if card.tainted:
+                            self.taint.mark_tainted(f"inspect_decision:{card.decision_id}")
+                        taint_str = "TAINTED" if card.tainted else "clean"
+                        opts_desc = "; ".join(
+                            f"[{o.key}{'*' if o.recommended else ''}] {redact(o.label)} "
+                            f"(action={o.action_kind}, args={_safe_args(o.action_args)})"
+                            for o in card.options
+                        )
+                        d_lines.append(
+                            f"- {card.decision_id} [{taint_str} | {card.urgency} | "
+                            f"{card.necessity_trigger}] {redact(card.title)}\n"
+                            f"  why_now: {redact(card.why_now)}\n"
+                            f"  cost_of_inaction: {redact(card.cost_of_inaction)}\n"
+                            f"  options: {opts_desc}"
+                        )
+                    blocks.append("\n".join(d_lines))
+
+            if section in ("all", "approvals"):
+                if self.approval_queue is None:
+                    blocks.append("## Pending Approvals\n(ApprovalQueue not attached)")
+                else:
+                    tickets = self.approval_queue.list_pending(now=now)
+                    a_lines = [f"## Pending Approvals (count={len(tickets)})"]
+                    for t in tickets[:10]:
+                        if t.tainted:
+                            self.taint.mark_tainted(f"inspect_approval:{t.approval_id}")
+                        a_lines.append(
+                            f"- {t.approval_id} [{t.action_type} | "
+                            f"{'TAINTED' if t.tainted else 'clean'}] {redact(t.reason)}"
+                        )
+                    blocks.append("\n".join(a_lines))
+
+            if section in ("all", "worktrees"):
+                paused_ids: set[str] = (
+                    {cp.task_id for cp in self.worker_runner.checkpoint_store.load_all()}
+                    if (
+                        self.worker_runner is not None
+                        and self.worker_runner.checkpoint_store is not None
+                    )
+                    else set()
+                )
+                wts = list_worktrees(
+                    self.config.workers.worktrees_root,
+                    paused_task_ids=paused_ids,
+                )
+                w_lines = [f"## Active Worktrees (count={len(wts)})"]
+                for idx, w in enumerate(wts, start=1):
+                    w_lines.append(
+                        f"- [{idx}] {w.task_id} branch={w.branch_name} "
+                        f"repo={redact(w.repo_root.name)} files={len(w.changed_files)} "
+                        f"dirty={w.is_dirty} paused={w.is_paused}"
+                    )
+                blocks.append("\n".join(w_lines))
+
+            return "\n\n".join(blocks)
+
         if name == "web_research":
             if self.worker_runner is None:
                 return "[Tool Error] WorkerRunner is not attached; web_research unavailable."
@@ -474,13 +670,16 @@ class ChatEngine:
             repo_raw = str(args.get("repo") or "").strip()
             repo_path: Path | None = None
             if repo_raw:
-                cand_repo = Path(repo_raw).expanduser().resolve()
-                if is_sensitive_host_path(cand_repo) or not (cand_repo / ".git").exists():
-                    return (
-                        f"[Tool Error] Disallowed repo path {repo_raw!r}: must be a real Git "
-                        "repository outside sensitive home/system directories."
+                try:
+                    repo_path = validate_worker_repo_path(
+                        Path(repo_raw),
+                        wiki_dir=self.config.paths.wiki_dir,
+                        log_dir=self.config.paths.log_dir,
+                        praxis_home=self.state_store.state_path.parent,
+                        worktrees_root=self.config.workers.worktrees_root,
                     )
-                repo_path = cand_repo
+                except ValueError as exc:
+                    return f"[Tool Error] Disallowed repo path {repo_raw!r}: {exc}"
             now = self.now()
             inv = WorkerInvocation(
                 task_id=new_ulid(now),
@@ -518,13 +717,16 @@ class ChatEngine:
             repo_raw = str(args.get("repo") or "").strip()
             repo_path: Path | None = None
             if repo_raw:
-                cand_repo = Path(repo_raw).expanduser().resolve()
-                if is_sensitive_host_path(cand_repo) or not (cand_repo / ".git").exists():
-                    return (
-                        f"[Tool Error] Disallowed repo path {repo_raw!r}: must be a real Git "
-                        "repository outside sensitive home/system directories."
+                try:
+                    repo_path = validate_worker_repo_path(
+                        Path(repo_raw),
+                        wiki_dir=self.config.paths.wiki_dir,
+                        log_dir=self.config.paths.log_dir,
+                        praxis_home=self.state_store.state_path.parent,
+                        worktrees_root=self.config.workers.worktrees_root,
                     )
-                repo_path = cand_repo
+                except ValueError as exc:
+                    return f"[Tool Error] Disallowed repo path {repo_raw!r}: {exc}"
             raw_ext: object = args.get("requested_external_skills")
             req_ext = (
                 [str(s).strip() for s in cast(list[object], raw_ext) if str(s).strip()]
@@ -705,82 +907,6 @@ class ChatEngine:
         )
 
 
-async def _run_streaming_turn(
-    engine: ChatEngine,
-    console: Console,
-    user_input: str,
-) -> None:
-    prev_len = len(engine.messages)
-    prev_turns = engine.user_turns_in_epoch
-    status: Status | None = Status("[dim]思考中...[/dim]", console=console)
-    status.start()
-    reasoning_chars = 0
-    started_text = False
-
-    def _stop_status() -> None:
-        nonlocal status
-        if status is not None:
-            status.stop()
-            status = None
-
-    def _on_reasoning(delta: str) -> None:
-        nonlocal reasoning_chars
-        reasoning_chars += len(delta)
-        if status is not None and not started_text:
-            status.update(f"[dim]思考中 ({reasoning_chars} chars)...[/dim]")
-
-    def _on_text(delta: str) -> None:
-        nonlocal started_text
-        if not started_text:
-            _stop_status()
-            console.print("[bold blue]Praxis >[/bold blue] ", end="")
-            started_text = True
-        sys.stdout.write(delta)
-        sys.stdout.flush()
-
-    def _on_tool(name: str, args_json: str) -> None:
-        nonlocal status, started_text
-        _stop_status()
-        if started_text:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-            started_text = False
-        console.print(f"[dim]→ 只读查阅: {name}({args_json})[/dim]")
-        status = Status("[dim]分析查阅结果...[/dim]", console=console)
-        status.start()
-
-    try:
-        reply = await engine.send_user_message(
-            user_input,
-            on_text_delta=_on_text,
-            on_reasoning_delta=_on_reasoning,
-            on_tool_call=_on_tool,
-        )
-        _stop_status()
-        if started_text:
-            sys.stdout.write("\n\n")
-            sys.stdout.flush()
-        elif reply:
-            console.print(f"[bold blue]Praxis >[/bold blue] {reply}\n")
-    except KeyboardInterrupt:
-        _stop_status()
-        if started_text:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-        del engine.messages[prev_len:]
-        engine.user_turns_in_epoch = prev_turns
-        console.print("[yellow]已中断当前回复（本轮已回滚）。[/yellow]")
-    except Exception as exc:
-        _stop_status()
-        if started_text:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-        # Roll back failed turn so the Epoch remains clean and interactive loop stays alive
-        del engine.messages[prev_len:]
-        engine.user_turns_in_epoch = prev_turns
-        console.print(f"[red]请求失败 ({type(exc).__name__}): {exc}[/red]")
-
-
 def print_approvals_table(
     console: Console,
     tickets: Sequence[ApprovalTicket],
@@ -809,7 +935,14 @@ def print_approvals_table(
             hours, rem = divmod(rem_sec, 3600)
             mins = rem // 60
             ttl_str = f"{hours}h{mins:02d}m"
-        table.add_row(t.approval_id, t.action_type, t.status, taint_badge, ttl_str, t.reason)
+        table.add_row(
+            t.approval_id,
+            t.action_type,
+            t.status,
+            taint_badge,
+            ttl_str,
+            escape_markup(t.reason),
+        )
     console.print(table)
 
 
@@ -822,10 +955,10 @@ def print_ticket_detail(console: Console, ticket: ApprovalTicket) -> None:
         f"[bold]Taint:[/bold] {taint_label}\n"
         f"[bold]Expires:[/bold] {ticket.expires_at.isoformat(timespec='seconds')}  |  "
         f"[bold]Hash:[/bold] {ticket.payload_hash[:23]}...\n"
-        f"[bold]Reason:[/bold] {ticket.reason}"
+        f"[bold]Reason:[/bold] {escape_markup(ticket.reason)}"
     )
     console.print(Panel(header, title="Approval Ticket"))
-    console.print(ticket.preview)
+    console.print(ticket.preview, markup=False)
 
 
 def print_distill_result(console: Console, res: DistillResult, *, now: datetime) -> None:
@@ -879,11 +1012,23 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
     else:
         pending_line = "\n[dim]待审票据: 0[/dim]"
 
+    focus_badge = ""
+    if (
+        engine.decision_recommender is not None
+        and engine.decision_recommender.boundary_store.is_focus_active(now=engine.now())
+    ):
+        focus_badge = "  |  [bold magenta]专注免打扰 (DND ON)[/bold magenta]"
+
     console.print(
         Panel.fit(
             "Praxis 主交互流（审批门 + 双态 Worker + 隔离联网）已就绪\n"
-            "记忆: [bold]/status[/bold] | [bold]/distill[/bold] | [bold]/learn [id][/bold] | "
+            "记忆: [bold]/status[/bold] | [bold]/sync[/bold] | [bold]/signals[/bold] | "
+            "[bold]/distill[/bold] | [bold]/learn [id][/bold] | "
             "[bold]/rebuild-l1[/bold] | [bold]/flush[/bold]\n"
+            "决策: [bold]/decisions [run][/bold] | [bold]/choose <id> <选项>[/bold] | "
+            "[bold]/dnd [on|off][/bold]\n"
+            "通道: [bold]/targets[/bold] | [bold]/focus <序号|前缀|main>[/bold] | "
+            "[bold]/attach-file <路径|URL>[/bold] | [bold]/cancel [id][/bold]\n"
             "审批: [bold]/approvals[/bold] | [bold]/revise <id> <批注>[/bold] | "
             "[bold]/approve <id>[/bold] | [bold]/reject <id>[/bold]\n"
             "执行: [bold]/dispatch <任务>[/bold] | [bold]/web <query>[/bold] | "
@@ -891,12 +1036,34 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
             "[bold]/backends[/bold] | [bold]/spaces[/bold] | [bold]/worktrees[/bold] | "
             "[bold]/diff[/bold] | [bold]/followup[/bold] | [bold]/merge[/bold] | "
             "[bold]/resume <task>[/bold] | [bold]/host <script>[/bold] | [bold]/exit[/bold]"
-            f"{pending_line}",
+            f"{pending_line}{focus_badge}",
             title="Praxis",
         )
     )
     if pending:
         print_approvals_table(console, pending, now=engine.now(), title="Pending Approvals")
+    if engine.decision_recommender is not None:
+        pending_decisions = engine.decision_recommender.decision_store.list_pending(
+            now=engine.now()
+        )
+        if pending_decisions:
+            console.print(
+                "[bold magenta]主动决策推荐（有用 × 必要，输入 `/choose <id> <选项>` 拍板）:"
+                "[/bold magenta]"
+            )
+            for card in pending_decisions[:3]:
+                taint_tag = " [bold red][TAINTED][/bold red]" if card.tainted else ""
+                opts_str = " | ".join(
+                    f"[bold]{escape_markup(o.key)}[/bold]: {escape_markup(o.label)}"
+                    + (" *" if o.recommended else "")
+                    for o in card.options
+                )
+                console.print(
+                    f"  - [cyan]{card.decision_id}[/cyan]{taint_tag} "
+                    f"[bold]{escape_markup(card.title)}[/bold]\n"
+                    f"    原因: {escape_markup(card.why_now)}\n"
+                    f"    选项: {opts_str} | defer / dismiss / mute"
+                )
     if engine.skill_curator is not None:
         recent_auto = list_recent_auto_evolutions(
             engine.skill_curator.skills_dir,
@@ -908,13 +1075,17 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
             console.print("[bold cyan]近期自治技能演进（无需审批，随时可一键回滚）:[/bold cyan]")
             for entry in recent_auto:
                 console.print(
-                    f"  - [green][auto {entry.action}][/green] {entry.skill_name} "
-                    f"({entry.note}) [dim]回滚: praxis skill rollback {entry.entry_id}[/dim]"
+                    f"  - [green][auto {entry.action}][/green] {escape_markup(entry.skill_name)} "
+                    f"({escape_markup(entry.note)}) "
+                    f"[dim]回滚: praxis skill rollback {entry.entry_id}[/dim]"
                 )
 
 
 KNOWN_SLASH_COMMANDS_HINT = (
-    "/status, /distill [days], /learn [task_id] [hint], /rebuild-l1 [days] [apply], "
+    "/status, /sync [source], /signals [--source S] [--category C] [--only-eval] [--days N], "
+    "/decisions [run], /choose <decision_id> <choice> [note], /dnd [on|off] [mins], "
+    "/targets, /focus <idx|prefix|main>, /attach-file <path|url|clear>, /cancel [task_id], "
+    "/distill [days], /learn [task_id] [hint], /rebuild-l1 [days] [apply], "
     "/approvals [id], /revise <id> <instruction>, /approve <id>, /reject <id> [reason], "
     "/roles, /skills, /backends, /spaces, /dispatch <spec>, "
     "/worktrees, /diff <id>, /followup <id> <spec>, /merge <id>, "
@@ -973,6 +1144,11 @@ async def handle_chat_worker_command(
         {
             "/rebuild-l1",
             "/learn",
+            "/sync",
+            "/signals",
+            "/decisions",
+            "/choose",
+            "/dnd",
             "/roles",
             "/skills",
             "/backends",
@@ -1080,6 +1256,277 @@ async def handle_chat_worker_command(
         console.print(
             f"[dim]执行 `/revise {learn_res.ticket.approval_id} <批注>` 修订，或 "
             f"`/approve {learn_res.ticket.approval_id}` 放行落盘。[/dim]"
+        )
+        return True
+
+    if cmd == "/sync":
+        if engine.source_pipeline is None:
+            console.print("[yellow]当前会话未挂载 SourcePipeline。[/yellow]")
+            return True
+        target_sid = arg_rest.split()[0] if arg_rest else None
+        status = Status("[dim]正在同步信息源并执行前置降噪...[/dim]", console=console)
+        status.start()
+        try:
+            report = await engine.source_pipeline.sync_all(now=now, source_id=target_sid)
+        except Exception as exc:
+            console.print(f"[red]信息源同步失败: {exc}[/red]")
+            return True
+        finally:
+            status.stop()
+        console.print(
+            f"[green]同步完成:[/green] inbox={report.inbox_processed} "
+            f"(failed={report.inbox_failed}) | evaluate={report.total_evaluated} "
+            f"log_only={report.total_logged_only} dropped={report.total_dropped} "
+            f"dup={report.total_duplicates}"
+        )
+        for s in report.source_summaries:
+            if s.error:
+                console.print(
+                    f"  [yellow]{escape_markup(s.source_id)} ({s.adapter}) error:[/yellow] "
+                    f"{escape_markup(s.error)}"
+                )
+        return True
+
+    if cmd == "/signals":
+        tokens = arg_rest.split()
+        sid_f: str | None = None
+        cat_f: str | None = None
+        only_eval = False
+        days_f = 7
+        q_tokens: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--source":
+                if idx + 1 >= len(tokens):
+                    console.print("[yellow]用法: /signals --source <source_id>[/yellow]")
+                    return True
+                sid_f = tokens[idx + 1]
+                idx += 2
+            elif tok == "--category":
+                if idx + 1 >= len(tokens):
+                    console.print("[yellow]用法: /signals --category <category>[/yellow]")
+                    return True
+                cat_f = tokens[idx + 1]
+                idx += 2
+            elif tok == "--only-eval":
+                only_eval = True
+                idx += 1
+            elif tok == "--days":
+                if idx + 1 >= len(tokens):
+                    console.print("[yellow]用法: /signals --days <1..3650>[/yellow]")
+                    return True
+                try:
+                    days_f = max(1, min(3650, int(tokens[idx + 1])))
+                except ValueError:
+                    console.print(
+                        f"[yellow]无效天数 {escape_markup(tokens[idx + 1])}，"
+                        "用法: /signals --days <整数>[/yellow]"
+                    )
+                    return True
+                idx += 2
+            else:
+                q_tokens.append(tok)
+                idx += 1
+        try:
+            events = engine.index_db.query_signals(
+                log_store=engine.log_store,
+                source_id=sid_f,
+                category=cat_f,
+                route_action="evaluate" if only_eval else None,
+                query=" ".join(q_tokens) or None,
+                since=now - timedelta(days=days_f),
+                limit=20,
+            )
+        except (PraxisError, ValueError, OSError) as exc:
+            console.print(f"[red]信号查询失败: {escape_markup(str(exc))}[/red]")
+            return True
+        if not events:
+            console.print("[dim]未命中任何统一信号。[/dim]")
+            return True
+        table = Table(title=f"Normalized Signals (last {days_f}d)")
+        table.add_column("Time", no_wrap=True)
+        table.add_column("Source", style="cyan", no_wrap=True)
+        table.add_column("Route", style="yellow", no_wrap=True)
+        table.add_column("Trust", no_wrap=True)
+        table.add_column("Summary")
+        for ev in events:
+            p = ev.payload
+            if isinstance(p, ExternalEventPayload):
+                trust_short = "ext" if ev.trust == "external_untrusted" else ev.trust
+                cat_safe = escape_markup(p.category or "-")
+                text_safe = escape_markup((p.title or p.summary)[:90])
+                table.add_row(
+                    ev.ts.strftime("%m-%d %H:%M"),
+                    escape_markup(p.source_id or p.origin),
+                    p.route_action or "-",
+                    trust_short,
+                    f"[{cat_safe}] {text_safe}",
+                )
+        console.print(table)
+        return True
+
+    if cmd == "/decisions":
+        if engine.decision_recommender is None:
+            console.print("[yellow]当前会话未挂载 DecisionRecommender。[/yellow]")
+            return True
+        if arg_rest.strip().lower() in ("run", "refresh"):
+            status = Status("[dim]正在执行跨源「必要 × 有用」决策推演...[/dim]", console=console)
+            status.start()
+            try:
+                rec = await engine.decision_recommender.recommend(now=now)
+            except Exception as exc:
+                console.print(f"[red]决策推演失败: {escape_markup(str(exc))}[/red]")
+                return True
+            finally:
+                status.stop()
+            if rec.skipped_reason:
+                console.print(f"[dim]{escape_markup(rec.skipped_reason)}[/dim]")
+        pending_cards = engine.decision_recommender.decision_store.list_pending(now=now)
+        if not pending_cards:
+            console.print("[dim]当前没有需要你拍板的主动决策推荐。[/dim]")
+            return True
+        for card in pending_cards:
+            taint_tag = " [bold red][TAINTED][/bold red]" if card.tainted else ""
+            lines = [
+                f"[bold]{escape_markup(card.title)}[/bold]{taint_tag} "
+                f"({card.necessity_trigger}, urgency={card.urgency})",
+                f"原因: {escape_markup(card.why_now)}",
+                f"不作为代价: {escape_markup(card.cost_of_inaction)}",
+                "选项:",
+            ]
+            for opt in card.options:
+                rec_mark = " [green](推荐)[/green]" if opt.recommended else ""
+                lines.append(
+                    f"  \\[{escape_markup(opt.key)}]{rec_mark} {escape_markup(opt.label)} "
+                    f"— {escape_markup(opt.consequence)}"
+                )
+            lines.append(
+                f"[dim]拍板: `/choose {card.decision_id} <选项|defer|dismiss|mute> [备注]`[/dim]"
+            )
+            console.print(Panel("\n".join(lines), title=f"Decision {card.decision_id}"))
+        return True
+
+    if cmd == "/choose":
+        if engine.decision_executor is None:
+            console.print("[yellow]当前会话未挂载 DecisionExecutor。[/yellow]")
+            return True
+        parts = arg_rest.split(maxsplit=2)
+        if len(parts) < 2:
+            console.print(
+                "[yellow]用法: /choose <decision_id> <A|B|defer|dismiss|mute> [note][/yellow]"
+            )
+            return True
+        did, choice_tok = parts[0], parts[1]
+        note_text = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+        try:
+            exec_res = engine.decision_executor.respond(
+                did,
+                choice_tok,
+                now=now,
+                note=note_text,
+                spaces_cfg=(
+                    engine.worker_runner.spaces_config if engine.worker_runner is not None else None
+                ),
+                backend_registry=(
+                    engine.worker_runner.backend_registry
+                    if engine.worker_runner is not None
+                    else None
+                ),
+                commit_dispatch=False,
+            )
+        except (PraxisError, ValueError) as exc:
+            console.print(f"[red]决策执行失败: {escape_markup(str(exc))}[/red]")
+            return True
+        if exec_res.dispatch_plan is not None:
+
+            async def _choose_jit_prompt(ticket: ApprovalTicket) -> bool:
+                print_ticket_detail(console, ticket)
+                try:
+                    ans = console.input(
+                        "[bold yellow]批准本次 JIT 临时提权? [y/N]: [/bold yellow]"
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    if engine.approval_queue is not None:
+                        engine.approval_queue.reject(
+                            ticket.approval_id, reason="Interrupted in chat", now=engine.now()
+                        )
+                    return False
+                if ans.lower() not in ("y", "yes"):
+                    if engine.approval_queue is not None:
+                        engine.approval_queue.reject(
+                            ticket.approval_id, reason="Denied in chat", now=engine.now()
+                        )
+                    return False
+                if engine.approval_queue is None:
+                    return False
+                engine.approval_queue.approve(ticket.approval_id, now=engine.now())
+                return True
+
+            confirmed = await confirm_and_execute_dispatch_plan(
+                engine,
+                console,
+                exec_res.dispatch_plan,
+                on_jit_escalate=_choose_jit_prompt,
+            )
+            if confirmed:
+                engine.decision_executor.commit_accepted(
+                    did,
+                    choice_tok,
+                    now=engine.now(),
+                    note=note_text,
+                    detail=exec_res.detail,
+                )
+                if exec_res.card.tainted:
+                    engine.taint.mark_tainted(f"decision:{exec_res.card.decision_id}")
+            else:
+                console.print("[dim]决策卡片仍保留为 pending，可随时重新 /choose。[/dim]")
+            return True
+
+        console.print(f"[green]{exec_res.outcome}:[/green] {escape_markup(exec_res.detail)}")
+        if exec_res.outcome == "executed":
+            if exec_res.card.tainted:
+                engine.taint.mark_tainted(f"decision:{exec_res.card.decision_id}")
+            chosen_key = (exec_res.card.chosen_option or "").upper()
+            chosen_opt = next(
+                (o for o in exec_res.card.options if o.key.upper() == chosen_key),
+                None,
+            )
+            if chosen_opt is not None and chosen_opt.action_kind == "update_l1":
+                try:
+                    await engine.projector.project_incremental(now=now, dry_run=False)
+                except Exception as exc:
+                    console.print(
+                        "[yellow]决策已记入 WAL，但实时 L1 投影跳过: "
+                        f"{escape_markup(str(exc))}[/yellow]"
+                    )
+        return True
+
+    if cmd == "/dnd":
+        if engine.decision_recommender is None:
+            console.print("[yellow]当前会话未挂载 DecisionBoundaryStore。[/yellow]")
+            return True
+        bstore = engine.decision_recommender.boundary_store
+        toks = arg_rest.split()
+        if not toks:
+            active = bstore.is_focus_active(now=now)
+            console.print(f"[cyan]专注免打扰模式 (focus_mode):[/cyan] {'ON' if active else 'OFF'}")
+            return True
+        flag = toks[0].lower()
+        if flag not in ("on", "off"):
+            console.print("[yellow]用法: /dnd [on|off] [minutes][/yellow]")
+            return True
+        mins: int | None = None
+        if flag == "on" and len(toks) > 1:
+            try:
+                mins = max(1, min(1440, int(toks[1])))
+            except ValueError:
+                console.print("[yellow]分钟数必须为整数，例如 `/dnd on 90`[/yellow]")
+                return True
+        st = bstore.set_focus_mode(flag == "on", now=now, duration_minutes=mins)
+        until_str = f" (至 {st.focus_until.strftime('%H:%M')})" if st.focus_until else ""
+        console.print(
+            f"[green]专注免打扰模式已{'开启' if st.focus_mode else '关闭'}[/green]{until_str}"
         )
         return True
 
@@ -1824,29 +2271,34 @@ async def confirm_and_execute_dispatch_plan(
     plan: DispatchPlan,
     *,
     on_jit_escalate: Callable[[ApprovalTicket], Any] | None = None,
-) -> None:
-    """Deterministic Python confirmation gate for DispatchPlan (never delegates params to LLM)."""
+) -> bool:
+    """Deterministic Python confirmation gate for DispatchPlan (never delegates params to LLM).
+
+    Returns True when the owner confirmed and execution was invoked, False otherwise.
+    """
     runner = engine.worker_runner
     if runner is None:
         console.print("[yellow]当前会话未挂载 WorkerRunner。[/yellow]")
-        return
+        return False
 
     body_lines = [
-        f"Space:    {plan.target_space or 'default (conservative fallback)'}",
-        f"Backend:  {plan.backend} ({plan.mode} / {plan.sandbox_profile})",
-        f"Role:     {plan.role_profile}",
-        f"Repo:     {plan.target_repo or '(none)'}",
-        f"Skills:   {', '.join(plan.skills) or '(none)'}",
-        f"AllowExt: {', '.join(plan.allowed_external_skills[:8]) or '(none)'}",
-        f"Spec:     {plan.spec[:240]}",
+        f"Space:    {escape_markup(plan.target_space or 'default (conservative fallback)')}",
+        f"Backend:  {escape_markup(plan.backend)} ({plan.mode} / {plan.sandbox_profile})",
+        f"Role:     {escape_markup(plan.role_profile)}",
+        f"Repo:     {escape_markup(str(plan.target_repo)) if plan.target_repo else '(none)'}",
+        f"Skills:   {escape_markup(', '.join(plan.skills)) or '(none)'}",
+        f"AllowExt: {escape_markup(', '.join(plan.allowed_external_skills[:8])) or '(none)'}",
+        f"Spec:     {escape_markup(plan.spec[:240])}",
     ]
     if plan.elevation_required_skills:
         body_lines.append(
             f"[bold yellow]Elevation Needed (jit_escalate):[/bold yellow] "
-            f"{', '.join(plan.elevation_required_skills)}"
+            f"{escape_markup(', '.join(plan.elevation_required_skills))}"
         )
     if plan.advisory_fail_closed_reason:
-        body_lines.append(f"[bold red]Fail-Closed:[/bold red] {plan.advisory_fail_closed_reason}")
+        body_lines.append(
+            f"[bold red]Fail-Closed:[/bold red] {escape_markup(plan.advisory_fail_closed_reason)}"
+        )
     if plan.tainted_web_capability or engine.taint.tainted:
         body_lines.append("[bold red][TAINTED][/bold red] 涉及公网/外部不可信输入")
 
@@ -1855,15 +2307,15 @@ async def confirm_and_execute_dispatch_plan(
         ans = console.input("[bold yellow]确认执行此派发计划? [y/N]: [/bold yellow]").strip()
     except (EOFError, KeyboardInterrupt):
         console.print("[dim]已取消派发。[/dim]")
-        return
+        return False
     if ans.lower() not in ("y", "yes"):
         console.print("[dim]已取消派发。[/dim]")
-        return
+        return False
 
     now = engine.now()
     inv = dispatch_plan_to_invocation(plan, task_id=new_ulid(now), config=engine.config)
     status = Status(
-        f"[dim]正在派发 Worker {plan.backend} ({inv.task_id})...[/dim]",
+        f"[dim]正在派发 Worker {escape_markup(plan.backend)} ({inv.task_id})...[/dim]",
         console=console,
     )
     status.start()
@@ -1882,98 +2334,21 @@ async def confirm_and_execute_dispatch_plan(
         console.print(
             f"[yellow]派发已暂停等待提权审批:[/yellow] task={ret.task_id} "
             f"approval_id={ret.approval_id}\n"
-            f"请执行 `/approve {ret.approval_id}` 后 `/resume {ret.task_id}`。\n{ret.summary}"
+            f"请执行 `/approve {ret.approval_id}` 后 `/resume {ret.task_id}`。\n"
+            f"{escape_markup(ret.summary)}"
         )
     else:
         console.print(
             f"[bold]Task:[/bold] {ret.task_id} | [bold]Status:[/bold] {ret.status} | "
-            f"[bold]Active:[/bold] {ret.active_sec:.1f}s\n{ret.summary}"
+            f"[bold]Active:[/bold] {ret.active_sec:.1f}s\n{escape_markup(ret.summary)}"
         )
+    return True
 
 
 async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
-    """Terminal REPL driver for `praxis` (no subcommand)."""
-    print_startup_banner(engine, console)
+    """Backward-compatible wrapper delegating to CliChannel -> ChannelRouter."""
+    from praxis.channels import ChannelRouter, CliChannel
 
-    orphans = engine.list_orphaned_drafts()
-    if orphans:
-        console.print(
-            f"[yellow]检测到 {len(orphans)} 份异常中断未结算草稿，正在自动恢复归档...[/yellow]"
-        )
-        try:
-            recovered_ids = await engine.recover_orphaned_drafts()
-            if recovered_ids:
-                console.print(
-                    f"[green]已恢复 {len(recovered_ids)} 份中断对话草稿[/green] "
-                    f"({', '.join(recovered_ids)})"
-                )
-        except Exception as exc:
-            console.print(f"[yellow]中断草稿自动恢复失败（原草稿已保留）: {exc}[/yellow]")
-
-    while True:
-        try:
-            user_input = console.input("[bold cyan]You > [/bold cyan]").strip()
-        except (EOFError, KeyboardInterrupt):
-            user_input = "/exit"
-
-        if not user_input:
-            continue
-
-        if await handle_chat_distill_command(engine, console, user_input):
-            continue
-
-        if await handle_chat_worker_command(engine, console, user_input):
-            continue
-
-        if handle_chat_approval_command(engine, console, user_input):
-            continue
-
-        if user_input == "/status":
-            now = engine.now()
-            state = engine.state_store.load_state(now=now)
-            backlog = engine.log_store.count_after(state.last_log_cursor)
-            console.print(
-                f"[dim]Threads={len(state.active_threads)} | "
-                f"Loops={len(state.pending_loops)} | "
-                f"Constraints={len(state.transient_constraints)} | "
-                f"Questions={len(state.open_questions)} | "
-                f"Backlog={backlog} | EpochChars={engine.approx_epoch_chars()}[/dim]"
-            )
-            continue
-
-        if user_input == "/flush":
-            try:
-                res = await engine.flush_epoch(rotate=True)
-                if res.settled:
-                    console.print(
-                        f"[green]已切帧结算[/green] digest={res.digest_event_id} "
-                        f"projected={res.projected_events} transcript={res.transcript_ref}"
-                    )
-                else:
-                    console.print("[dim]当前帧无对话内容，无需结算。[/dim]")
-            except (PraxisError, OSError, ValueError) as exc:
-                console.print(f"[red]切帧结算失败: {exc}[/red]")
-            continue
-
-        if user_input in ("/exit", "/quit"):
-            if engine.user_turns_in_epoch > 0:
-                console.print("[dim]正在结算当前帧并更新 L1...[/dim]")
-                try:
-                    res = await engine.flush_epoch(rotate=False)
-                    if res.settled:
-                        console.print(
-                            f"[green]结算完成[/green] digest={res.digest_event_id} "
-                            f"projected={res.projected_events}"
-                        )
-                except (PraxisError, OSError, ValueError, KeyboardInterrupt) as exc:
-                    console.print(f"[red]退出结算失败（原始对话未覆盖旧 L1）: {exc}[/red]")
-            break
-
-        if handle_unknown_slash_command(console, user_input):
-            continue
-
-        await _run_streaming_turn(engine, console, user_input)
-        if engine.pending_dispatch_plan is not None:
-            pending_plan = engine.pending_dispatch_plan
-            engine.pending_dispatch_plan = None
-            await confirm_and_execute_dispatch_plan(engine, console, pending_plan)
+    router = ChannelRouter(engine=engine)
+    cli = CliChannel(router=router, console=console)
+    await cli.run_repl()
