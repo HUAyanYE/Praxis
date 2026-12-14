@@ -235,9 +235,10 @@ def merge_worktree(
             "refusing to merge worktree onto a dirty main working tree."
         )
 
-    # 2. If worktree has uncommitted worker edits, snapshot them onto praxis/<task_id> first
+    # 2. Inspect dirty worktree edits — NEVER mutate git history during dry_run=True!
     wt_status = _git(info.worktree_path, ["status", "--porcelain"])
-    if wt_status.returncode == 0 and wt_status.stdout.strip():
+    has_dirty_edits = bool(wt_status.returncode == 0 and wt_status.stdout.strip())
+    if has_dirty_edits and not dry_run:
         add_res = _git(info.worktree_path, ["add", "-A"])
         if add_res.returncode != 0:
             raise SandboxError(f"Failed to stage worktree edits: {add_res.stderr.strip()}")
@@ -249,9 +250,9 @@ def merge_worktree(
             err_msg = commit_res.stderr.strip() or commit_res.stdout.strip()
             raise SandboxError(f"Failed to commit worktree snapshot: {err_msg}")
 
-    # 3. Ensure branch has commits ahead of main HEAD
+    # 3. Ensure branch has commits ahead of main HEAD (or pending dirty edits in dry_run)
     ahead = _count_ahead_commits(info.repo_root, info.branch_name)
-    if ahead == 0:
+    if ahead == 0 and not (dry_run and has_dirty_edits):
         return MergeWorktreeResult(
             task_id=info.task_id,
             repo_root=info.repo_root,
@@ -262,32 +263,38 @@ def merge_worktree(
         )
 
     # 4. Lossless conflict preflight (never dirties main working tree)
-    has_conflicts, conflict_files, conflict_detail = _preflight_merge_conflicts(
-        info.repo_root, info.branch_name
-    )
-    if has_conflicts:
-        return MergeWorktreeResult(
-            task_id=info.task_id,
-            repo_root=info.repo_root,
-            branch_name=info.branch_name,
-            merged=False,
-            has_conflicts=True,
-            conflict_files=conflict_files,
-            detail=(
-                f"Merge conflict detected in {conflict_files or '(see git output)'}; "
-                f"main repo untouched. Run `/followup {info.task_id}` to resolve in worktree. "
-                f"{conflict_detail}"
-            ).strip(),
+    if ahead > 0:
+        has_conflicts, conflict_files, conflict_detail = _preflight_merge_conflicts(
+            info.repo_root, info.branch_name
         )
+        if has_conflicts:
+            return MergeWorktreeResult(
+                task_id=info.task_id,
+                repo_root=info.repo_root,
+                branch_name=info.branch_name,
+                merged=False,
+                has_conflicts=True,
+                conflict_files=conflict_files,
+                detail=(
+                    f"Merge conflict detected in {conflict_files or '(see git output)'}; "
+                    f"main repo untouched. Run `/followup {info.task_id}` to resolve in worktree. "
+                    f"{conflict_detail}"
+                ).strip(),
+            )
 
     if dry_run:
+        dirty_note = (
+            " (+ uncommitted worktree edits will be snapshotted on confirm)"
+            if has_dirty_edits
+            else ""
+        )
         return MergeWorktreeResult(
             task_id=info.task_id,
             repo_root=info.repo_root,
             branch_name=info.branch_name,
             merged=False,
             has_conflicts=False,
-            detail=f"Preflight passed: {ahead} commit(s) ready to merge cleanly.",
+            detail=f"Preflight passed: {ahead} commit(s) ready to merge cleanly{dirty_note}.",
         )
 
     # 5. Execute merge into main repo

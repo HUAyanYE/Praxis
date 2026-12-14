@@ -126,3 +126,32 @@ def is_sensitive_host_path(path: Path, *, praxis_home: Path | None = None) -> bo
             return True
 
     return False
+
+
+def validate_worker_repo_path(
+    raw_repo: Path,
+    *,
+    wiki_dir: Path,
+    log_dir: Path,
+    praxis_home: Path | None = None,
+    worktrees_root: Path | None = None,
+) -> Path:
+    """Validate a worker target repo is a real Git repo outside sensitive/Praxis-internal dirs."""
+    cand = raw_repo.expanduser().resolve()
+    if is_sensitive_host_path(cand, praxis_home=praxis_home):
+        raise ValueError(f"Blocked sensitive host directory as worker repo: {cand}")
+    wiki_root = wiki_dir.expanduser().resolve()
+    log_root = log_dir.expanduser().resolve()
+    if cand == wiki_root or cand.is_relative_to(wiki_root):
+        raise ValueError(f"PersonalWiki cannot be mounted as a coding worker repo: {cand}")
+    if cand == log_root or cand.is_relative_to(log_root):
+        raise ValueError(f"PersonalLog cannot be mounted as a coding worker repo: {cand}")
+    if worktrees_root is not None:
+        wt_root = worktrees_root.expanduser().resolve()
+        if cand == wt_root or cand.is_relative_to(wt_root):
+            raise ValueError(f"Worktrees root cannot be mounted as a source repo: {cand}")
+    if not (cand / ".git").exists():
+        raise ValueError(
+            f"Worker target repo must be a valid Git repository containing .git: {cand}"
+        )
+    return cand
