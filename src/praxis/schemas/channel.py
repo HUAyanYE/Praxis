@@ -25,6 +25,8 @@ ControlActionKind = Literal[
     "recommend",
     "confirm_action",
     "cancel_action",
+    "list_models",
+    "switch_model",
 ]
 WorkerEventPhase = Literal[
     "started",

@@ -26,6 +26,7 @@ from praxis.memory.context_packer import pack_main_epoch_prefix
 from praxis.memory.distiller import Distiller, DistillResult
 from praxis.memory.projector import Projector
 from praxis.memory.skill_curator import SkillCurator
+from praxis.models.router import ModelRouter
 from praxis.schemas.approval import ApprovalTicket
 from praxis.schemas.backend_manifest import DispatchPlan
 from praxis.schemas.log import (
@@ -308,6 +309,7 @@ class ChatEngine:
         decision_executor: DecisionExecutor | None = None,
         worker_runner: WorkerRunner | None = None,
         host_sandbox: HostGatedSandbox | None = None,
+        model_router: ModelRouter | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
@@ -325,6 +327,7 @@ class ChatEngine:
         self.decision_executor = decision_executor
         self.worker_runner = worker_runner
         self.host_sandbox = host_sandbox
+        self.model_router = model_router
         self._now_fn = now_fn or (lambda: datetime.now(self.config.timezone.zoneinfo()))
         self.messages: list[dict[str, Any]] = []
         self._epoch_new_turn_start_idx: int = 1
@@ -1019,6 +1022,11 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
     ):
         focus_badge = "  |  [bold magenta]专注免打扰 (DND ON)[/bold magenta]"
 
+    model_badge = ""
+    if engine.model_router is not None:
+        model_label = escape_markup(engine.model_router.active_summary())
+        model_badge = f"  |  [bold cyan]模型:[/bold cyan] {model_label}"
+
     console.print(
         Panel.fit(
             "Praxis 主交互流（审批门 + 双态 Worker + 隔离联网）已就绪\n"
@@ -1028,7 +1036,8 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
             "决策: [bold]/decisions [run][/bold] | [bold]/choose <id> <选项>[/bold] | "
             "[bold]/dnd [on|off][/bold]\n"
             "通道: [bold]/targets[/bold] | [bold]/focus <序号|前缀|main>[/bold] | "
-            "[bold]/attach-file <路径|URL>[/bold] | [bold]/cancel [id][/bold]\n"
+            "[bold]/attach-file <路径|URL>[/bold] | [bold]/cancel [id][/bold] | "
+            "[bold]/model [名称|角色=名称][/bold]\n"
             "审批: [bold]/approvals[/bold] | [bold]/revise <id> <批注>[/bold] | "
             "[bold]/approve <id>[/bold] | [bold]/reject <id>[/bold]\n"
             "执行: [bold]/dispatch <任务>[/bold] | [bold]/web <query>[/bold] | "
@@ -1036,7 +1045,7 @@ def print_startup_banner(engine: ChatEngine, console: Console) -> None:
             "[bold]/backends[/bold] | [bold]/spaces[/bold] | [bold]/worktrees[/bold] | "
             "[bold]/diff[/bold] | [bold]/followup[/bold] | [bold]/merge[/bold] | "
             "[bold]/resume <task>[/bold] | [bold]/host <script>[/bold] | [bold]/exit[/bold]"
-            f"{pending_line}{focus_badge}",
+            f"{pending_line}{focus_badge}{model_badge}",
             title="Praxis",
         )
     )
@@ -1085,6 +1094,7 @@ KNOWN_SLASH_COMMANDS_HINT = (
     "/status, /sync [source], /signals [--source S] [--category C] [--only-eval] [--days N], "
     "/decisions [run], /choose <decision_id> <choice> [note], /dnd [on|off] [mins], "
     "/targets, /focus <idx|prefix|main>, /attach-file <path|url|clear>, /cancel [task_id], "
+    "/model [name|role=name], "
     "/distill [days], /learn [task_id] [hint], /rebuild-l1 [days] [apply], "
     "/approvals [id], /revise <id> <instruction>, /approve <id>, /reject <id> [reason], "
     "/roles, /skills, /backends, /spaces, /dispatch <spec>, "

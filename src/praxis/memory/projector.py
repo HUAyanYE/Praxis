@@ -15,6 +15,7 @@ from praxis.memory.reducer import (
     ReduceResult,
     reduce_state,
 )
+from praxis.models.router import RoleBoundLLMClient
 from praxis.schemas.log import LogEvent, SystemAuditPayload, extract_searchable_text
 from praxis.schemas.state import ActiveStateL1, ProjectionBatchOutput
 from praxis.storage.log_store import LogStore, new_ulid
@@ -250,6 +251,12 @@ class Projector:
                 max_batches=max_batches,
             )
 
+    def _effective_batch_max_chars(self) -> int:
+        if isinstance(self.llm_client, RoleBoundLLMClient):
+            _, prof = self.llm_client.active_profile()
+            return self.config.batch_max_chars(prof.context_window_tokens)
+        return self.config.batch_max_chars()
+
     async def _project_incremental_locked(
         self,
         *,
@@ -258,7 +265,7 @@ class Projector:
         max_batches: int = 5,
     ) -> ProjectRunSummary:
         state = self.state_store.load_state(now=now)
-        max_chars = self.config.batch_max_chars()
+        max_chars = self._effective_batch_max_chars()
         limit = self.config.projector.batch_max_events
 
         batches = 0
@@ -338,7 +345,7 @@ class Projector:
         since = now - timedelta(days=days)
         events = self.log_store.read_range(since=since, until=now, skip_system_audit=True)
         max_events = self.config.projector.batch_max_events
-        max_chars = self.config.batch_max_chars()
+        max_chars = self._effective_batch_max_chars()
 
         current = seed_state
         idx = 0

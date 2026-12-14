@@ -259,9 +259,14 @@ class PraxisConfig(BaseModel):
     distiller: DistillerConfig = Field(default_factory=DistillerConfig)
     workers: WorkersConfig = Field(default_factory=WorkersConfig)
 
-    def batch_max_chars(self) -> int:
+    def batch_max_chars(self, context_window_tokens: int | None = None) -> int:
+        window = (
+            context_window_tokens
+            if context_window_tokens is not None
+            else self.llm.default.context_window_tokens
+        )
         return int(
-            self.llm.default.context_window_tokens
+            window
             * self.projector.batch_context_ratio
             * self.projector.chars_per_token_est
         )
@@ -350,6 +355,14 @@ def decision_boundary_path_for(home: Path) -> Path:
 
 def channel_state_path_for(home: Path) -> Path:
     return home / "channel-state.json"
+
+
+def models_path_for(home: Path) -> Path:
+    return home / "models.toml"
+
+
+def env_path_for(home: Path) -> Path:
+    return home / ".env"
 
 
 def load_config(home: Path | None = None) -> PraxisConfig:

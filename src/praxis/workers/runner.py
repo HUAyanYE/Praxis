@@ -20,6 +20,7 @@ from praxis.gatekeeper.leases import CapabilityLeaseStore
 from praxis.llm.client import LLMClientProtocol
 from praxis.memory.context_packer import pack_external_worker_prompt, pack_worker_context
 from praxis.memory.projector import Projector
+from praxis.models.router import RoleBoundLLMClient
 from praxis.schemas.approval import JitEscalateActionPayload
 from praxis.schemas.backend_manifest import CompiledEnforcement, SpacesRegistryConfig
 from praxis.schemas.log import (
@@ -445,10 +446,15 @@ class WorkerRunner:
                     authorized_skills=() if inline_skills else resolved_skills,
                 )
             )
+            active_llm_cfg = (
+                self.llm_client.active_profile()[1]
+                if isinstance(self.llm_client, RoleBoundLLMClient)
+                else self.config.llm.default
+            )
             result, inline_resumed = await run_inhouse_readonly_worker(
                 invocation=invocation,
                 llm_client=self.llm_client,
-                llm_config=self.config.llm.default,
+                llm_config=active_llm_cfg,
                 wiki_reader=self.wiki_reader,
                 state_l1=state_l1,
                 roles_dir=self.roles_dir,
@@ -472,7 +478,7 @@ class WorkerRunner:
                 invocation=invocation,
                 worker_return=result,
                 paused_resumed=resumed_from_pause or inline_resumed,
-                model_label=self.config.llm.default.model,
+                model_label=active_llm_cfg.model,
                 role_name=role_spec.name if role_spec is not None else None,
                 skills_used=[s.name for s in resolved_skills],
                 run_projector=run_projector,

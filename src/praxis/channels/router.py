@@ -36,6 +36,7 @@ from praxis.schemas.channel import (
     WorkerStatusEvent,
 )
 from praxis.schemas.log import LogEvent, SystemAuditPayload
+from praxis.schemas.model import ALL_MODEL_ROLES
 from praxis.schemas.signal import AttachmentRef, Signal, derive_signal_external_id
 from praxis.schemas.worker import WorkerBudget, WorkerInvocation
 from praxis.storage.atomic import atomic_write_text, file_lock
@@ -1245,12 +1246,18 @@ class ChannelRouter:
                 else 0
             )
             running_cnt = len(self.running_worker_task_ids())
+            model_line = (
+                f"Active Model: {self.engine.model_router.active_summary()}"
+                if self.engine.model_router is not None
+                else f"Active Model: {self.engine.config.llm.default.model}"
+            )
             return [
                 DigestNoticeEvent(
                     title="Praxis Status",
                     items=[
                         f"Active Target ({meta.channel_id}): {active} | "
                         f"BgWorkersRunning={running_cnt}",
+                        model_line,
                         f"Threads={len(state.active_threads)} | Loops={len(state.pending_loops)} | "
                         f"Constraints={len(state.transient_constraints)} | "
                         f"Questions={len(state.open_questions)} | Backlog={backlog}",
@@ -1260,6 +1267,152 @@ class ChannelRouter:
                     ],
                 )
             ]
+
+        if ev.action == "list_models":
+            mrouter = self.engine.model_router
+            if mrouter is None:
+                return [
+                    DigestNoticeEvent(
+                        title="Models",
+                        items=["ModelRouter is not attached to this session."],
+                    )
+                ]
+            mrouter.reload()
+            statuses = mrouter.list_statuses()
+            if not statuses:
+                return [
+                    DigestNoticeEvent(
+                        title="Models",
+                        items=[
+                            "No model profiles configured in ~/.praxis/models.toml. "
+                            "Run `praxis model discover --register` or `praxis model add ...`."
+                        ],
+                    )
+                ]
+            items_m: list[str] = []
+            for st in statuses:
+                mark = "* " if st.is_active else "  "
+                roles_str = f" routes=[{','.join(st.bound_roles)}]" if st.bound_roles else ""
+                auth_s = (
+                    "no-key"
+                    if st.auth_status == "no_key_needed"
+                    else ("ready" if st.auth_status == "ready" else f"MISSING {st.api_key_env}")
+                )
+                items_m.append(
+                    f"{mark}{st.name}: {st.model} "
+                    f"[{st.provider}/{st.locality} | json={st.json_mode} | {auth_s}]{roles_str}"
+                )
+            return [DigestNoticeEvent(title="Configured Models", items=items_m)]
+
+        if ev.action == "switch_model":
+            if meta.security_tier != "local_trusted":
+                return [
+                    DigestNoticeEvent(
+                        title="Model Switch Denied",
+                        items=[
+                            "Security policy blocks model/route switching from remote_relayed "
+                            "channels to prevent unauthorized cloud exfiltration or models.toml "
+                            "modification. Switch models from a local_trusted CLI session."
+                        ],
+                    )
+                ]
+            mrouter = self.engine.model_router
+            if mrouter is None:
+                return [
+                    DigestNoticeEvent(
+                        title="Model Switch Unavailable",
+                        items=["ModelRouter is not attached."],
+                    )
+                ]
+            mrouter.reload()
+            role_raw = str(ev.args.get("role") or "").strip().lower()
+            profile_arg = str(ev.args.get("profile") or "").strip()
+            persist_flag = _parse_bool_arg(ev.args.get("persist"), default=True)
+            try:
+                if role_raw:
+                    if role_raw not in ALL_MODEL_ROLES:
+                        raise ValueError(
+                            f"Unknown model role {role_raw!r}. "
+                            f"Valid: {', '.join(ALL_MODEL_ROLES)}"
+                        )
+                    if not profile_arg:
+                        raise ValueError(
+                            f"Specify a profile name or 'default' to clear role {role_raw!r} "
+                            f"(e.g. `/model {role_raw}=default`)."
+                        )
+                    mrouter.set_route(role_raw, profile_arg, persist=persist_flag)
+                    target_desc = (
+                        "active default"
+                        if profile_arg.lower() in ("default", "active", "none")
+                        else profile_arg
+                    )
+                    self.engine.log_store.append(
+                        LogEvent(
+                            id=new_ulid(now),
+                            ts=now,
+                            kind="system_audit",
+                            trust="derived",
+                            payload=SystemAuditPayload(
+                                action="model_route_updated",
+                                detail=(
+                                    f"channel={meta.channel_id} "
+                                    f"role={role_raw} -> {target_desc}"
+                                ),
+                                related_ids=[],
+                            ),
+                        ),
+                        force=True,
+                    )
+                    return [
+                        DigestNoticeEvent(
+                            title="Model Route Updated",
+                            items=[f"Role {role_raw!r} -> {target_desc}"],
+                        )
+                    ]
+                if not profile_arg:
+                    raise ValueError("Provide a model profile name.")
+                switched_name, switched_prof = mrouter.switch_active(
+                    profile_arg, persist=persist_flag
+                )
+                self.engine.log_store.append(
+                    LogEvent(
+                        id=new_ulid(now),
+                        ts=now,
+                        kind="system_audit",
+                        trust="derived",
+                        payload=SystemAuditPayload(
+                            action="model_active_switched",
+                            detail=(
+                                f"channel={meta.channel_id} active={switched_name} "
+                                f"({switched_prof.provider}/{switched_prof.effective_locality()})"
+                            ),
+                            related_ids=[],
+                        ),
+                    ),
+                    force=True,
+                )
+                notice_items = [
+                    f"Active model -> {switched_name} "
+                    f"({switched_prof.provider}/{switched_prof.effective_locality()}: "
+                    f"{switched_prof.model})"
+                ]
+                pinned_chat = mrouter.registry.routes.get("chat")
+                if pinned_chat and pinned_chat != switched_name:
+                    chat_prof = mrouter.registry.profiles[pinned_chat]
+                    notice_items.append(
+                        f"Warning: role 'chat' is explicitly pinned to {pinned_chat!r} "
+                        f"({chat_prof.provider}/{chat_prof.effective_locality()}) and still "
+                        f"overrides active for chat turns; run `/model chat=default` to follow "
+                        f"{switched_name!r}."
+                    )
+                return [
+                    DigestNoticeEvent(
+                        title="Active Model Switched",
+                        items=notice_items,
+                    )
+                ]
+            except (PraxisError, ValueError) as exc:
+                return [DigestNoticeEvent(title="Model Switch Failed", items=[str(exc)])]
 
         if ev.action == "list_targets":
             targets = self.list_targets(meta.channel_id)

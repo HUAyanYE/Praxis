@@ -296,6 +296,49 @@ class CliChannel:
             self.render_events(events)
             return True
 
+        if cmd == "/model":
+            if not arg_rest:
+                events = await self.router.handle_envelope(
+                    ChannelInboundEnvelope(
+                        meta=self.meta,
+                        event=ControlActionEvent(action="list_models"),
+                    )
+                )
+                self.render_events(events)
+                return True
+            usage_hint = (
+                "[yellow]用法:[/yellow] `/model <profile>` 或 "
+                "`/model <role>=<profile|default>`"
+            )
+            if "=" in arg_rest:
+                r_part, p_part = arg_rest.split("=", 1)
+                role_tok = r_part.strip()
+                prof_tok = p_part.strip()
+                bad_pair = (
+                    not role_tok
+                    or not prof_tok
+                    or len(role_tok.split()) > 1
+                    or len(prof_tok.split()) > 1
+                )
+                if bad_pair:
+                    self.console.print(usage_hint)
+                    return True
+                args_m: dict[str, object] = {"role": role_tok, "profile": prof_tok}
+            else:
+                toks = arg_rest.split()
+                if len(toks) != 1:
+                    self.console.print(usage_hint)
+                    return True
+                args_m = {"profile": toks[0]}
+            events = await self.router.handle_envelope(
+                ChannelInboundEnvelope(
+                    meta=self.meta,
+                    event=ControlActionEvent(action="switch_model", args=args_m),
+                )
+            )
+            self.render_events(events)
+            return True
+
         if cmd == "/focus":
             if not arg_rest:
                 active = self.router.get_active_target(self.meta.channel_id)

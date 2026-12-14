@@ -27,6 +27,7 @@ from praxis.schemas.approval import (
     JitEscalateActionPayload,
 )
 from praxis.schemas.log import TrustLevel
+from praxis.schemas.model import ModelProfile
 from praxis.schemas.state import ActiveStateL1
 from praxis.schemas.worker import WorkerInvocation, WorkerReturn
 from praxis.storage.wiki_reader import WikiReader
@@ -110,7 +111,7 @@ async def run_inhouse_readonly_worker(
     *,
     invocation: WorkerInvocation,
     llm_client: LLMClientProtocol,
-    llm_config: LLMProviderConfig,
+    llm_config: LLMProviderConfig | ModelProfile,
     wiki_reader: WikiReader,
     state_l1: ActiveStateL1,
     roles_dir: Path,

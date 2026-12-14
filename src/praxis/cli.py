@@ -33,10 +33,12 @@ from praxis.config import (
     decision_boundary_path_for,
     decisions_path_for,
     distill_queue_path_for,
+    env_path_for,
     host_scripts_path_for,
     inbox_dir_for,
     leases_path_for,
     load_config,
+    models_path_for,
     paused_tasks_path_for,
     render_default_config_toml,
     resolve_praxis_home,
@@ -71,10 +73,16 @@ from praxis.gatekeeper.skill_patcher import (
     set_skill_flags,
 )
 from praxis.gatekeeper.wiki_patcher import apply_patch_payload
-from praxis.llm.client import LLMClient
 from praxis.memory.distiller import Distiller
 from praxis.memory.projector import Projector
 from praxis.memory.skill_curator import SkillCurator
+from praxis.models import (
+    ModelRegistryStore,
+    ModelRouter,
+    SecretResolver,
+    discover_local_models,
+    render_default_models_toml,
+)
 from praxis.schemas.approval import (
     ActionType,
     ApprovalTicket,
@@ -90,6 +98,14 @@ from praxis.schemas.log import (
     LogEvent,
     TrustLevel,
     extract_searchable_text,
+)
+from praxis.schemas.model import (
+    ALL_MODEL_ROLES,
+    JsonMode,
+    MaxTokensParam,
+    ModelProfile,
+    ModelProviderKind,
+    ModelRole,
 )
 from praxis.schemas.signal import (
     AttachmentRef,
@@ -143,6 +159,7 @@ skill_app = typer.Typer(help="Manage scoped Skills, Curator evolution, pin/lock,
 source_app = typer.Typer(help="Manage pluggable input Sources and sync state.")
 boundary_app = typer.Typer(help="Inspect and tune dynamic DecisionBoundary & focus mode.")
 bridge_app = typer.Typer(help="Run JSONL RemoteBridgeChannel for heterogeneous remote relays.")
+model_app = typer.Typer(help="Manage pluggable LLM model profiles, routing, and local discovery.")
 app.add_typer(index_app, name="index")
 app.add_typer(worktree_app, name="worktree")
 app.add_typer(backend_app, name="backend")
@@ -150,6 +167,7 @@ app.add_typer(skill_app, name="skill")
 app.add_typer(source_app, name="source")
 app.add_typer(boundary_app, name="boundary")
 app.add_typer(bridge_app, name="bridge")
+app.add_typer(model_app, name="model")
 
 console = Console()
 
@@ -165,6 +183,18 @@ def _build_runtime(
     wiki_reader = WikiReader(cfg.paths.wiki_dir)
     state_store = StateStore(state_path_for(resolved_home), distill_queue_path_for(resolved_home))
     return resolved_home, cfg, log_store, index_db, wiki_reader, state_store
+
+
+def _build_model_router(home: Path, cfg: PraxisConfig) -> ModelRouter:
+    store = ModelRegistryStore(models_path_for(home))
+    registry = store.load(legacy_default=cfg.llm.default)
+    secrets = SecretResolver(env_file=env_path_for(home))
+    return ModelRouter(
+        registry=registry,
+        secret_resolver=secrets,
+        store=store,
+        legacy_default=cfg.llm.default,
+    )
 
 
 def _handle_error(exc: Exception) -> None:
@@ -283,8 +313,8 @@ def main(ctx: typer.Context) -> None:
         return
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
-        llm = LLMClient(cfg.llm.default)
-        projector = Projector(cfg, log_store, state_store, llm)
+        mrouter = _build_model_router(home, cfg)
+        projector = Projector(cfg, log_store, state_store, mrouter.for_role("projector"))
         approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         distiller = Distiller(
             config=cfg,
@@ -292,7 +322,7 @@ def main(ctx: typer.Context) -> None:
             state_store=state_store,
             wiki_reader=wiki_reader,
             approval_queue=approval_queue,
-            llm_client=llm,
+            llm_client=mrouter.for_role("distiller"),
         )
         skill_curator = SkillCurator(
             config=cfg,
@@ -300,7 +330,7 @@ def main(ctx: typer.Context) -> None:
             log_store=log_store,
             telemetry_store=TelemetryStore(telemetry_runs_path_for(home)),
             approval_queue=approval_queue,
-            llm_client=llm,
+            llm_client=mrouter.for_role("curator"),
         )
         host_sandbox = HostGatedSandbox(
             host_scripts_path=host_scripts_path_for(home),
@@ -315,6 +345,7 @@ def main(ctx: typer.Context) -> None:
             state_store,
             approval_queue=approval_queue,
             host_sandbox=host_sandbox,
+            model_router=mrouter,
         )
         source_pipeline = SourcePipeline(
             sources_config=load_sources_config(sources_path_for(home)),
@@ -323,7 +354,7 @@ def main(ctx: typer.Context) -> None:
             index_db=index_db,
             inbox_dir=inbox_dir_for(home),
             worker_runner=worker_runner,
-            llm_client=llm,
+            llm_client=mrouter.for_role("normalizer"),
         )
         boundary_store = DecisionBoundaryStore(decision_boundary_path_for(home))
         decision_store = DecisionStore(decisions_path_for(home))
@@ -336,7 +367,7 @@ def main(ctx: typer.Context) -> None:
             state_store=state_store,
             boundary_store=boundary_store,
             decision_store=decision_store,
-            llm_client=llm,
+            llm_client=mrouter.for_role("recommender"),
             checkpoint_store=CheckpointStore(paused_tasks_path_for(home)),
         )
         decision_executor = DecisionExecutor(
@@ -353,7 +384,8 @@ def main(ctx: typer.Context) -> None:
             index_db=index_db,
             wiki_reader=wiki_reader,
             state_store=state_store,
-            llm_client=llm,
+            llm_client=mrouter.for_role("chat"),
+            model_router=mrouter,
             projector=projector,
             approval_queue=approval_queue,
             distiller=distiller,
@@ -423,11 +455,19 @@ def init(
         if not sources_file.exists():
             atomic_write_text(sources_file, render_default_sources_toml())
             console.print(f"[green]Created sources template:[/green] {sources_file}")
+        models_file = models_path_for(home)
+        if not models_file.exists():
+            atomic_write_text(models_file, render_default_models_toml())
+            console.print(f"[green]Created models registry:[/green] {models_file}")
         inbox_dir = inbox_dir_for(home)
         inbox_dir.mkdir(parents=True, exist_ok=True)
         blobs_dir = blobs_dir_for(home)
         blobs_dir.mkdir(parents=True, exist_ok=True)
         console.print(f"[green]Initialized inbox & blobs:[/green] {inbox_dir} | {blobs_dir}")
+        console.print(
+            "[dim]Next: run `praxis model discover --register` for local Ollama/LM Studio, "
+            "or `praxis model add ...` (API keys may go in env or ~/.praxis/.env).[/dim]"
+        )
     except Exception as exc:
         _handle_error(exc)
 
@@ -523,9 +563,9 @@ def project(
 ) -> None:
     """Incrementally project unconsumed PersonalLog events into L1 active-state.yaml."""
     try:
-        _, cfg, log_store, _, _, state_store = _build_runtime()
+        home, cfg, log_store, _, _, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
+        llm = _build_model_router(home, cfg).for_role("projector")
         projector = Projector(cfg, log_store, state_store, llm)
         summary = asyncio.run(
             projector.project_incremental(now=now, dry_run=dry_run, max_batches=max_batches)
@@ -552,9 +592,9 @@ def rebuild_l1(
 ) -> None:
     """Slow-track full replay of recent PersonalLog to recalibrate L1 active-state."""
     try:
-        _, cfg, log_store, _, _, state_store = _build_runtime()
+        home, cfg, log_store, _, _, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
+        llm = _build_model_router(home, cfg).for_role("projector")
         projector = Projector(cfg, log_store, state_store, llm)
         res = asyncio.run(projector.rebuild_l1(now=now, days=days, apply=apply))
         console.print(
@@ -575,12 +615,13 @@ def status(
 ) -> None:
     """Display current L1 active state, cursor lag, and character budget usage."""
     try:
-        _, cfg, log_store, _, _, state_store = _build_runtime()
+        home, cfg, log_store, _, _, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
         state = state_store.load_state(now=now)
         backlog = log_store.count_after(state.last_log_cursor)
         yaml_len = len(dump_state_yaml(state))
         budget = cfg.l1.warn_char_budget
+        active_model_str = _build_model_router(home, cfg).active_summary()
 
         if as_json:
             payload = {
@@ -588,11 +629,13 @@ def status(
                 "unprojected_backlog": backlog,
                 "yaml_chars": yaml_len,
                 "warn_char_budget": budget,
+                "active_model": active_model_str,
             }
             console.print(json.dumps(payload, ensure_ascii=False, indent=2))
             return
 
         console.print(
+            f"[bold]Model:[/bold] {escape_markup(active_model_str)}  |  "
             f"[bold]Cursor:[/bold] {state.last_log_cursor or 'None'}  |  "
             f"[bold]Backlog:[/bold] {backlog}  |  "
             f"[bold]Size:[/bold] {yaml_len}/{budget} chars"
@@ -646,7 +689,7 @@ def distill(
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
+        mrouter = _build_model_router(home, cfg)
         approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         distiller = Distiller(
             config=cfg,
@@ -654,7 +697,7 @@ def distill(
             state_store=state_store,
             wiki_reader=wiki_reader,
             approval_queue=approval_queue,
-            llm_client=llm,
+            llm_client=mrouter.for_role("distiller"),
         )
         res = asyncio.run(distiller.run_distill(now=now, days=days))
         print_distill_result(console, res, now=now)
@@ -733,7 +776,7 @@ def distill(
             log_store=log_store,
             telemetry_store=telemetry_store,
             approval_queue=approval_queue,
-            llm_client=llm,
+            llm_client=mrouter.for_role("curator"),
         )
         curate_res = asyncio.run(
             curator.curate(now=now, days=lookback, run_emergence_llm=True)
@@ -792,7 +835,7 @@ def revise(
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
+        mrouter = _build_model_router(home, cfg)
         queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         target_ticket = queue.get(approval_id)
         if target_ticket.action_type == "skill_apply_patch":
@@ -802,7 +845,7 @@ def revise(
                 log_store=log_store,
                 telemetry_store=TelemetryStore(telemetry_runs_path_for(home)),
                 approval_queue=queue,
-                llm_client=llm,
+                llm_client=mrouter.for_role("curator"),
             )
             new_ticket = asyncio.run(
                 curator.revise_ticket(approval_id, instruction=instruction, now=now)
@@ -824,7 +867,7 @@ def revise(
             state_store=state_store,
             wiki_reader=wiki_reader,
             approval_queue=queue,
-            llm_client=llm,
+            llm_client=mrouter.for_role("distiller"),
         )
         res = asyncio.run(distiller.revise_ticket(approval_id, instruction=instruction, now=now))
         console.print(f"[green]Revised[/green] (old ticket {approval_id} superseded)")
@@ -889,9 +932,11 @@ def _build_worker_runner(
     *,
     approval_queue: ApprovalQueue | None = None,
     host_sandbox: HostGatedSandbox | None = None,
+    model_router: ModelRouter | None = None,
 ) -> WorkerRunner:
-    llm = LLMClient(cfg.llm.default)
-    projector = Projector(cfg, log_store, state_store, llm)
+    mrouter = model_router if model_router is not None else _build_model_router(home, cfg)
+    llm = mrouter.for_role("worker")
+    projector = Projector(cfg, log_store, state_store, mrouter.for_role("projector"))
     queue = (
         approval_queue
         if approval_queue is not None
@@ -1674,7 +1719,7 @@ def skill_learn(
     try:
         home, cfg, log_store, index_db, _, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
+        llm = _build_model_router(home, cfg).for_role("curator")
         queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         curator = SkillCurator(
             config=cfg,
@@ -1724,7 +1769,7 @@ def skill_curate(
     try:
         home, cfg, log_store, index_db, _, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
+        llm = _build_model_router(home, cfg).for_role("curator")
         queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         curator = SkillCurator(
             config=cfg,
@@ -1935,8 +1980,10 @@ def sync_sources(
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
-        runner = _build_worker_runner(home, cfg, log_store, index_db, wiki_reader, state_store)
+        mrouter = _build_model_router(home, cfg)
+        runner = _build_worker_runner(
+            home, cfg, log_store, index_db, wiki_reader, state_store, model_router=mrouter
+        )
         pipeline = SourcePipeline(
             sources_config=load_sources_config(sources_path_for(home)),
             state_store=SourceStateStore(sources_state_path_for(home)),
@@ -1944,7 +1991,7 @@ def sync_sources(
             index_db=index_db,
             inbox_dir=inbox_dir_for(home),
             worker_runner=runner,
-            llm_client=llm,
+            llm_client=mrouter.for_role("normalizer"),
         )
         report = asyncio.run(pipeline.sync_all(now=now, source_id=source_id))
         console.print(
@@ -1976,7 +2023,7 @@ def sync_sources(
                 state_store=state_store,
                 boundary_store=bstore,
                 decision_store=dstore,
-                llm_client=llm,
+                llm_client=mrouter.for_role("recommender"),
                 checkpoint_store=CheckpointStore(paused_tasks_path_for(home)),
             )
             try:
@@ -2029,7 +2076,7 @@ def ingest_signal_cmd(
     try:
         home, cfg, log_store, index_db, _, _ = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
-        llm = LLMClient(cfg.llm.default)
+        llm = _build_model_router(home, cfg).for_role("normalizer")
         pipeline = SourcePipeline(
             sources_config=load_sources_config(sources_path_for(home)),
             state_store=SourceStateStore(sources_state_path_for(home)),
@@ -2173,7 +2220,7 @@ def decisions_cmd(
         bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
         dstore = DecisionStore(decisions_path_for(home))
         if run:
-            llm = LLMClient(cfg.llm.default)
+            llm = _build_model_router(home, cfg).for_role("recommender")
             recommender = DecisionRecommender(
                 config=cfg,
                 home=home,
@@ -2445,7 +2492,7 @@ def decide_cmd(
             )
             if chosen_opt is not None and chosen_opt.action_kind == "update_l1":
                 try:
-                    llm = LLMClient(cfg.llm.default)
+                    llm = _build_model_router(home, cfg).for_role("projector")
                     asyncio.run(
                         Projector(cfg, log_store, state_store, llm).project_incremental(
                             now=now,
@@ -2567,8 +2614,8 @@ def bridge_run_cmd(
     """Process an inbound remote JSONL batch through ChannelRouter with remote_relayed guards."""
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
-        llm = LLMClient(cfg.llm.default)
-        projector = Projector(cfg, log_store, state_store, llm)
+        mrouter = _build_model_router(home, cfg)
+        projector = Projector(cfg, log_store, state_store, mrouter.for_role("projector"))
         approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
         host_sandbox = HostGatedSandbox(
             host_scripts_path=host_scripts_path_for(home),
@@ -2583,6 +2630,7 @@ def bridge_run_cmd(
             state_store,
             approval_queue=approval_queue,
             host_sandbox=host_sandbox,
+            model_router=mrouter,
         )
         source_pipeline = SourcePipeline(
             sources_config=load_sources_config(sources_path_for(home)),
@@ -2591,7 +2639,7 @@ def bridge_run_cmd(
             index_db=index_db,
             inbox_dir=inbox_dir_for(home),
             worker_runner=worker_runner,
-            llm_client=llm,
+            llm_client=mrouter.for_role("normalizer"),
         )
         bstore = DecisionBoundaryStore(decision_boundary_path_for(home))
         dstore = DecisionStore(decisions_path_for(home))
@@ -2601,7 +2649,8 @@ def bridge_run_cmd(
             index_db=index_db,
             wiki_reader=wiki_reader,
             state_store=state_store,
-            llm_client=llm,
+            llm_client=mrouter.for_role("chat"),
+            model_router=mrouter,
             projector=projector,
             approval_queue=approval_queue,
             source_pipeline=source_pipeline,
@@ -2614,7 +2663,7 @@ def bridge_run_cmd(
                 state_store=state_store,
                 boundary_store=bstore,
                 decision_store=dstore,
-                llm_client=llm,
+                llm_client=mrouter.for_role("recommender"),
                 checkpoint_store=CheckpointStore(paused_tasks_path_for(home)),
             ),
             decision_executor=DecisionExecutor(
@@ -2647,5 +2696,307 @@ def bridge_run_cmd(
             f"[green]Bridge processed {count} frame(s)[/green] "
             f"-> {escape_markup(str(outbox_jsonl))}"
         )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@model_app.command("list")
+def model_list() -> None:
+    """List registered LLM model profiles, active selection, per-role routes, and auth status."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        mrouter = _build_model_router(home, cfg)
+        statuses = mrouter.list_statuses()
+        if not statuses:
+            console.print(
+                "[dim]No model profiles configured. Run `praxis model discover --register` "
+                "or `praxis model add ...`.[/dim]"
+            )
+            return
+        table = Table(title="Configured Model Profiles (~/.praxis/models.toml)")
+        table.add_column("Profile", style="bold cyan", no_wrap=True)
+        table.add_column("Provider", no_wrap=True)
+        table.add_column("Model")
+        table.add_column("Locality", no_wrap=True)
+        table.add_column("Routes / Active", style="green")
+        table.add_column("JSON Mode", no_wrap=True)
+        table.add_column("Auth", no_wrap=True)
+        for st in statuses:
+            tags: list[str] = []
+            if st.is_active:
+                tags.append("ACTIVE")
+            if st.bound_roles:
+                tags.append(",".join(st.bound_roles))
+            if st.auth_status == "no_key_needed":
+                auth_s = "[dim]local (no key)[/dim]"
+            elif st.auth_status == "ready":
+                auth_s = f"[green]ready[/green] ({escape_markup(st.api_key_env or '')})"
+            else:
+                auth_s = f"[yellow]missing[/yellow] ({escape_markup(st.api_key_env or '')})"
+            table.add_row(
+                escape_markup(st.name),
+                st.provider,
+                escape_markup(st.model),
+                st.locality,
+                escape_markup(" | ".join(tags) if tags else "-"),
+                st.json_mode,
+                auth_s,
+            )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@model_app.command("add")
+def model_add(
+    name: Annotated[str, typer.Argument(help="Short profile name (e.g. deepseek, qwen_local)")],
+    provider: Annotated[
+        ModelProviderKind,
+        typer.Option("--provider", help="Wire adapter: openai_compat|ollama|anthropic|gemini"),
+    ],
+    model: Annotated[str, typer.Option("--model", help="Remote or local model identifier")],
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override API/server base URL (auto-defaulted if omitted)"),
+    ] = None,
+    api_key_env: Annotated[
+        str | None,
+        typer.Option("--api-key-env", help="Env var name holding API key (omit for local models)"),
+    ] = None,
+    json_mode: Annotated[
+        JsonMode | None,
+        typer.Option(
+            "--json-mode",
+            help="JSON mode: json_schema|json_object|prompt_only (auto per provider if omitted)",
+        ),
+    ] = None,
+    max_tokens_param: Annotated[
+        MaxTokensParam,
+        typer.Option("--max-tokens-param", help="openai_compat: max_tokens|max_completion_tokens"),
+    ] = "max_tokens",
+    context_window: Annotated[int, typer.Option("--context-window", min=4096)] = 32_768,
+    max_output: Annotated[int, typer.Option("--max-output", min=256)] = 4_096,
+    timeout_sec: Annotated[float, typer.Option("--timeout", min=5.0)] = 90.0,
+    use: Annotated[
+        bool,
+        typer.Option("--use", help="Also switch active default model to this profile"),
+    ] = False,
+) -> None:
+    """Register or update a pluggable model profile in ~/.praxis/models.toml."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        store = ModelRegistryStore(models_path_for(home))
+        resolved_json_mode: JsonMode = (
+            json_mode
+            if json_mode is not None
+            else ("prompt_only" if provider in ("anthropic", "ollama") else "json_object")
+        )
+        prof = ModelProfile(
+            provider=provider,
+            model=model,
+            base_url=base_url or "",
+            api_key_env=(api_key_env or "").strip() or None,
+            context_window_tokens=context_window,
+            max_output_tokens=max_output,
+            max_tokens_param=max_tokens_param,
+            json_mode=resolved_json_mode,
+            timeout_sec=timeout_sec,
+        )
+        updated = store.upsert_profile(
+            name,
+            prof,
+            set_active=use,
+            legacy_default=cfg.llm.default,
+        )
+        active_note = " [ACTIVE]" if updated.active == name else ""
+        console.print(
+            f"[green]Saved model profile:[/green] {escape_markup(name)}{active_note} "
+            f"({prof.provider}/{prof.effective_locality()} -> {escape_markup(prof.model)} @ "
+            f"{escape_markup(prof.base_url)})"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@model_app.command("use")
+def model_use(
+    name: Annotated[
+        str,
+        typer.Argument(help="Profile name to activate (or 'default' with --role to clear route)"),
+    ],
+    role: Annotated[
+        ModelRole | None,
+        typer.Option(
+            "--role",
+            help=f"Optional role route ({'|'.join(ALL_MODEL_ROLES)}); omit to set global active",
+        ),
+    ] = None,
+) -> None:
+    """Switch the global active model or bind a specific subsystem role route."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        store = ModelRegistryStore(models_path_for(home))
+        if role is not None:
+            updated = store.set_route(role, name, legacy_default=cfg.llm.default)
+            bound = updated.routes.get(role)
+            if bound is None:
+                active_esc = escape_markup(updated.active)
+                console.print(
+                    f"[green]Cleared route:[/green] {role} -> follows active ({active_esc})"
+                )
+            else:
+                console.print(f"[green]Bound route:[/green] {role} -> {escape_markup(bound)}")
+            return
+        updated = store.set_active(name, legacy_default=cfg.llm.default)
+        prof = updated.profiles[name]
+        console.print(
+            f"[green]Active model switched:[/green] {escape_markup(name)} "
+            f"({prof.provider}/{prof.effective_locality()}: {escape_markup(prof.model)})"
+        )
+        pinned_chat = updated.routes.get("chat")
+        if pinned_chat and pinned_chat != name:
+            chat_p = updated.profiles[pinned_chat]
+            console.print(
+                f"[yellow]Note:[/yellow] role 'chat' is pinned to "
+                f"{escape_markup(pinned_chat)} ({chat_p.provider}/{chat_p.effective_locality()}) "
+                "and overrides active. Run `praxis model use default --role chat` to clear."
+            )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@model_app.command("remove")
+def model_remove(
+    name: Annotated[str, typer.Argument(help="Profile name to remove (must not be active)")],
+) -> None:
+    """Remove an inactive model profile from ~/.praxis/models.toml."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        store = ModelRegistryStore(models_path_for(home))
+        store.remove_profile(name, legacy_default=cfg.llm.default)
+        console.print(f"[green]Removed model profile:[/green] {escape_markup(name)}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@model_app.command("test")
+def model_test(
+    name: Annotated[
+        str | None,
+        typer.Argument(help="Optional profile name to probe (defaults to active chat profile)"),
+    ] = None,
+) -> None:
+    """Run a live connectivity + auth + structured JSON probe against a model profile."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        mrouter = _build_model_router(home, cfg)
+        res = asyncio.run(mrouter.probe_profile(name))
+        if res.ok:
+            reply_esc = escape_markup(res.reply_preview)
+            console.print(
+                f"[green]PASS[/green] {escape_markup(res.profile_name)} "
+                f"({res.provider}/{res.locality}: {escape_markup(res.model)}) | "
+                f"{res.latency_ms}ms | json_ok={res.json_ok} | reply={reply_esc}"
+            )
+            return
+        console.print(
+            f"[bold red]FAIL[/bold red] {escape_markup(res.profile_name)} "
+            f"({res.provider}/{res.locality}: {escape_markup(res.model)}) | "
+            f"{res.latency_ms}ms\n  {escape_markup(res.error or 'Unknown error')}"
+        )
+        raise typer.Exit(code=4)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@model_app.command("discover")
+def model_discover(
+    register: Annotated[
+        bool,
+        typer.Option("--register", help="Register discovered local models into models.toml"),
+    ] = False,
+    ollama_url: Annotated[
+        str,
+        typer.Option("--ollama-url", help="Local Ollama base URL"),
+    ] = "http://127.0.0.1:11434",
+    lmstudio_url: Annotated[
+        str,
+        typer.Option("--lmstudio-url", help="Local LM Studio OpenAI-compat base URL"),
+    ] = "http://127.0.0.1:1234/v1",
+) -> None:
+    """Probe local Ollama & LM Studio servers and optionally register discovered models."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        found = asyncio.run(
+            discover_local_models(ollama_url=ollama_url, lmstudio_url=lmstudio_url)
+        )
+        if not found:
+            console.print(
+                "[dim]No running local models detected on "
+                f"{escape_markup(ollama_url)} or {escape_markup(lmstudio_url)}.[/dim]"
+            )
+            return
+        table = Table(title=f"Discovered Local Models ({len(found)})")
+        table.add_column("Suggested Profile", style="bold cyan", no_wrap=True)
+        table.add_column("Engine", no_wrap=True)
+        table.add_column("Provider", no_wrap=True)
+        table.add_column("Model")
+        table.add_column("Base URL")
+        for item in found:
+            table.add_row(
+                escape_markup(item.suggested_profile),
+                item.engine_name,
+                item.provider,
+                escape_markup(item.model),
+                escape_markup(item.base_url),
+            )
+        console.print(table)
+        if register:
+            store = ModelRegistryStore(models_path_for(home))
+            existing_before = store.exists()
+            should_auto_activate = not existing_before
+            if existing_before:
+                cur_reg = store.load(legacy_default=cfg.llm.default)
+                discovered_models = {item.model for item in found}
+                starter = cur_reg.profiles.get("local_ollama")
+                if (
+                    cur_reg.active == "local_ollama"
+                    and set(cur_reg.profiles.keys()) == {"local_ollama"}
+                    and starter is not None
+                    and starter.model not in discovered_models
+                ):
+                    should_auto_activate = True
+            for idx, item in enumerate(found):
+                prof = ModelProfile(
+                    provider=item.provider,
+                    model=item.model,
+                    base_url=item.base_url,
+                    api_key_env=None,
+                    context_window_tokens=32_768,
+                    max_output_tokens=4_096,
+                    max_tokens_param="max_tokens",
+                    json_mode="prompt_only",
+                )
+                store.upsert_profile(
+                    item.suggested_profile,
+                    prof,
+                    set_active=(should_auto_activate and idx == 0),
+                    legacy_default=None if not existing_before else cfg.llm.default,
+                )
+            console.print(
+                f"[green]Registered {len(found)} local model profile(s)[/green] "
+                f"in {models_path_for(home)}."
+            )
+            if should_auto_activate:
+                first_esc = escape_markup(found[0].suggested_profile)
+                console.print(f"[green]Active model set to:[/green] {first_esc}")
+            else:
+                cur_active = store.load(legacy_default=cfg.llm.default).active
+                console.print(
+                    f"[dim]Active model remains {escape_markup(cur_active)}; "
+                    "run `praxis model use <profile>` to switch.[/dim]"
+                )
     except Exception as exc:
         _handle_error(exc)
