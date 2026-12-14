@@ -8,6 +8,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from praxis.schemas.signal import AttachmentRef
+
 ULID_RE = re.compile(r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")
 
 TrustLevel = Literal["owner", "derived", "external_untrusted"]
@@ -57,6 +59,15 @@ class ExternalEventPayload(BaseModel):
     origin: str = Field(min_length=1, max_length=120)
     summary: str = Field(min_length=1, max_length=16_000)
     url_or_ref: str | None = None
+    # M6a optional lossless unified Signal fields (100% backward compatible with legacy WAL)
+    source_id: str | None = None
+    external_id: str | None = None
+    category: str | None = None
+    title: str | None = None
+    tags: list[str] = Field(default_factory=list[str])
+    metrics: dict[str, float] = Field(default_factory=dict[str, float])
+    attachments: list[AttachmentRef] = Field(default_factory=list[AttachmentRef])
+    route_action: Literal["log_only", "evaluate"] | None = None
 
 
 class SystemAuditPayload(BaseModel):
@@ -129,7 +140,16 @@ def extract_searchable_text(event: LogEvent) -> str:
         parts.extend(p.artifacts)
         return "\n".join(part for part in parts if part)
     if isinstance(p, ExternalEventPayload):
-        parts = [p.origin, p.summary]
+        parts = [p.origin]
+        if p.source_id:
+            parts.append(f"source:{p.source_id}")
+        if p.category:
+            parts.append(f"category:{p.category}")
+        if p.title:
+            parts.append(p.title)
+        parts.append(p.summary)
+        if p.tags:
+            parts.append(" ".join(p.tags))
         if p.url_or_ref:
             parts.append(p.url_or_ref)
         return "\n".join(part for part in parts if part)

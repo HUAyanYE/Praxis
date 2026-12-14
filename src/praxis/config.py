@@ -324,6 +324,34 @@ def spaces_path_for(home: Path) -> Path:
     return home / "spaces.toml"
 
 
+def blobs_dir_for(home: Path) -> Path:
+    return home / "blobs"
+
+
+def sources_path_for(home: Path) -> Path:
+    return home / "sources.toml"
+
+
+def sources_state_path_for(home: Path) -> Path:
+    return home / "sources" / "state.json"
+
+
+def inbox_dir_for(home: Path) -> Path:
+    return home / "inbox"
+
+
+def decisions_path_for(home: Path) -> Path:
+    return home / "decisions.json"
+
+
+def decision_boundary_path_for(home: Path) -> Path:
+    return home / "decision-boundary.json"
+
+
+def channel_state_path_for(home: Path) -> Path:
+    return home / "channel-state.json"
+
+
 def load_config(home: Path | None = None) -> PraxisConfig:
     resolved_home = resolve_praxis_home(home)
     cfg_file = config_path_for(resolved_home)

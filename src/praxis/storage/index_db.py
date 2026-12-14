@@ -8,16 +8,25 @@ import os
 import sqlite3
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from praxis.schemas.log import LogEvent, TrustLevel, extract_searchable_text
+from praxis.schemas.log import (
+    ExternalEventPayload,
+    LogEvent,
+    TrustLevel,
+    extract_searchable_text,
+)
+from praxis.schemas.signal import MetricOp, MetricRuleConfig
 from praxis.storage.atomic import file_lock
 from praxis.storage.log_store import LogStore
+
+INDEX_SCHEMA_VERSION = "2"
 
 TRUST_WEIGHTS: dict[str, float] = {
     "owner": 1.0,
@@ -39,12 +48,17 @@ CREATE TABLE IF NOT EXISTS events_meta (
     ts_epoch REAL NOT NULL,
     kind TEXT NOT NULL,
     trust TEXT NOT NULL,
+    source_id TEXT,
+    category TEXT,
+    route_action TEXT,
     searchable_text TEXT NOT NULL,
     raw_json TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events_meta(ts_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_events_trust ON events_meta(trust);
+CREATE INDEX IF NOT EXISTS idx_events_kind_source ON events_meta(kind, source_id, category);
+CREATE INDEX IF NOT EXISTS idx_events_route_action ON events_meta(kind, route_action, id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     id UNINDEXED,
@@ -52,6 +66,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     tokenize = 'trigram'
 );
 """
+
+
+def _extract_signal_cols(event: LogEvent) -> tuple[str | None, str | None, str | None]:
+    p = event.payload
+    if isinstance(p, ExternalEventPayload):
+        return p.source_id, p.category, p.route_action
+    return None, None, None
 
 
 class SearchHit(BaseModel):
@@ -120,16 +141,17 @@ class IndexDB:
         searchable = extract_searchable_text(event)
         raw_json = event.model_dump_json()
         ts_epoch = event.ts.timestamp()
+        source_id, category, route_action = _extract_signal_cols(event)
         with file_lock(self.db_path):
             existed = self.db_path.exists()
             try:
                 with self._connect() as conn:
                     if not existed:
                         self._init_schema(conn)
+                        self._set_meta(conn, "schema_version", INDEX_SCHEMA_VERSION)
                         # Mark as NOT full-rebuilt so search() reconciles any pre-existing shards
                         self._set_meta(conn, "full_built", "0")
                     else:
-                        # Ensure index_meta exists for legacy DBs created before hardening
                         conn.execute(
                             "CREATE TABLE IF NOT EXISTS index_meta "
                             "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -138,10 +160,21 @@ class IndexDB:
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO events_meta
-                            (id, ts_epoch, kind, trust, searchable_text, raw_json)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                            (id, ts_epoch, kind, trust, source_id, category, route_action,
+                             searchable_text, raw_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (event.id, ts_epoch, event.kind, event.trust, searchable, raw_json),
+                        (
+                            event.id,
+                            ts_epoch,
+                            event.kind,
+                            event.trust,
+                            source_id,
+                            category,
+                            route_action,
+                            searchable,
+                            raw_json,
+                        ),
                     )
                     conn.execute(
                         "INSERT INTO events_fts (id, searchable_text) VALUES (?, ?)",
@@ -151,7 +184,7 @@ class IndexDB:
                     if event.id > prev_latest:
                         self._set_meta(conn, "latest_id", event.id)
             except sqlite3.DatabaseError:
-                # Corrupted disposable cache; next ensure_ready() will rebuild cleanly
+                # Legacy or corrupted disposable cache; next ensure_ready() will rebuild cleanly
                 return
 
     def rebuild(self, log_store: LogStore) -> int:
@@ -166,15 +199,22 @@ class IndexDB:
             os.close(fd)
             tmp_path = Path(tmp_name)
             try:
-                meta_rows: dict[str, tuple[str, float, str, str, str, str]] = {}
+                meta_rows: dict[
+                    str,
+                    tuple[str, float, str, str, str | None, str | None, str | None, str, str],
+                ] = {}
                 max_id = ""
                 for event in log_store.iter_all():
                     searchable = extract_searchable_text(event)
+                    source_id, category, route_action = _extract_signal_cols(event)
                     meta_rows[event.id] = (
                         event.id,
                         event.ts.timestamp(),
                         event.kind,
                         event.trust,
+                        source_id,
+                        category,
+                        route_action,
                         searchable,
                         event.model_dump_json(),
                     )
@@ -188,15 +228,17 @@ class IndexDB:
                         conn.executemany(
                             """
                             INSERT OR REPLACE INTO events_meta
-                                (id, ts_epoch, kind, trust, searchable_text, raw_json)
-                            VALUES (?, ?, ?, ?, ?, ?)
+                                (id, ts_epoch, kind, trust, source_id, category, route_action,
+                                 searchable_text, raw_json)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             rows,
                         )
                         conn.executemany(
                             "INSERT INTO events_fts (id, searchable_text) VALUES (?, ?)",
-                            [(r[0], r[4]) for r in rows],
+                            [(r[0], r[7]) for r in rows],
                         )
+                    self._set_meta(conn, "schema_version", INDEX_SCHEMA_VERSION)
                     self._set_meta(conn, "full_built", "1")
                     self._set_meta(conn, "latest_id", max_id)
                     conn.commit()
@@ -236,6 +278,7 @@ class IndexDB:
             return
         try:
             with self._connect(readonly=True) as conn:
+                schema_ver = self._get_meta(conn, "schema_version")
                 full_built = self._get_meta(conn, "full_built")
                 indexed_latest = self._get_meta(conn, "latest_id") or ""
         except sqlite3.DatabaseError:
@@ -243,7 +286,7 @@ class IndexDB:
             return
 
         wal_latest = log_store.latest_id() or ""
-        if full_built != "1" or indexed_latest != wal_latest:
+        if schema_ver != INDEX_SCHEMA_VERSION or full_built != "1" or indexed_latest != wal_latest:
             self.rebuild(log_store)
 
     def search(
@@ -353,3 +396,115 @@ class IndexDB:
 
         scored.sort(key=lambda h: (h.score, h.event.id), reverse=True)
         return scored[:limit]
+
+    def query_signals(
+        self,
+        *,
+        log_store: LogStore,
+        source_id: str | None = None,
+        category: str | None = None,
+        trust: TrustLevel | None = None,
+        route_action: Literal["log_only", "evaluate"] | None = None,
+        tags: Sequence[str] = (),
+        query: str | None = None,
+        metric_filter: tuple[str, MetricOp, float] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        after_event_id: str | None = None,
+        oldest_first: bool = False,
+        order_by_id: bool = False,
+        limit: int = 50,
+    ) -> list[LogEvent]:
+        """Unified read/filter surface over normalized external_event Signals in PersonalLog."""
+        if limit <= 0:
+            return []
+        self.ensure_ready(log_store)
+
+        clauses: list[str] = ["kind = 'external_event'"]
+        params: list[object] = []
+
+        if source_id and source_id.strip():
+            clauses.append("source_id = ?")
+            params.append(source_id.strip().lower())
+        if category and category.strip():
+            clauses.append("category = ?")
+            params.append(category.strip().lower())
+        if trust is not None:
+            clauses.append("trust = ?")
+            params.append(trust)
+        if route_action is not None:
+            clauses.append("route_action = ?")
+            params.append(route_action)
+        if since is not None:
+            clauses.append("ts_epoch >= ?")
+            params.append(since.timestamp())
+        if until is not None:
+            clauses.append("ts_epoch <= ?")
+            params.append(until.timestamp())
+        if after_event_id and after_event_id.strip():
+            clauses.append("id > ?")
+            params.append(after_event_id.strip())
+        if query and query.replace("\x00", "").strip():
+            for tok in query.replace("\x00", "").strip().split():
+                clauses.append("searchable_text LIKE ? ESCAPE '\\'")
+                params.append(f"%{_escape_like(tok)}%")
+
+        has_cursor = bool(after_event_id and after_event_id.strip())
+        if has_cursor or order_by_id:
+            # Cursor pagination MUST order strictly by id ASC to match `id > ?` with zero skips
+            order_sql = "ORDER BY id ASC"
+        else:
+            order_dir = "ASC" if oldest_first else "DESC"
+            order_sql = f"ORDER BY ts_epoch {order_dir}, id {order_dir}"
+
+        needs_post_filter = bool(tags) or metric_filter is not None
+        required_tags = {t.strip().lower() for t in tags if t.strip()}
+        metric_rule = (
+            MetricRuleConfig(
+                metric=metric_filter[0],
+                op=metric_filter[1],
+                value=metric_filter[2],
+            )
+            if metric_filter is not None
+            else None
+        )
+
+        if needs_post_filter:
+            sql = f"SELECT raw_json FROM events_meta WHERE {' AND '.join(clauses)} {order_sql}"
+            sql_params = list(params)
+        else:
+            sql = (
+                f"SELECT raw_json FROM events_meta WHERE {' AND '.join(clauses)} "
+                f"{order_sql} LIMIT ?"
+            )
+            sql_params = [*params, limit]
+
+        def _fetch_filtered() -> list[LogEvent]:
+            matched: list[LogEvent] = []
+            with self._connect(readonly=True) as conn:
+                cur = conn.execute(sql, sql_params)
+                while True:
+                    chunk = cur.fetchmany(200)
+                    if not chunk:
+                        break
+                    for row in chunk:
+                        ev = LogEvent.model_validate_json(str(row["raw_json"]))
+                        p = ev.payload
+                        if not isinstance(p, ExternalEventPayload):
+                            continue
+                        if required_tags:
+                            ev_tags = {t.strip().lower() for t in p.tags}
+                            if not required_tags.issubset(ev_tags):
+                                continue
+                        if metric_rule is not None and not metric_rule.matches(p.metrics):
+                            continue
+                        matched.append(ev)
+                        if len(matched) >= limit:
+                            return matched
+            return matched
+
+        try:
+            return _fetch_filtered()
+        except sqlite3.DatabaseError:
+            self.rebuild(log_store)
+            return _fetch_filtered()
