@@ -245,6 +245,16 @@ class WorkersConfig(BaseModel):
     backends: dict[str, ExternalBackendConfig] = Field(default_factory=_default_worker_backends)
 
 
+class RuntimeConfig(BaseModel):
+    """Persistent Kernel Daemon (Plan B C/S) scheduling and shutdown settings."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sync_interval_sec: int = Field(default=300, ge=0, le=86_400)
+    recommend_on_sync: bool = True
+    graceful_shutdown_sec: float = Field(default=10.0, gt=0.0, le=120.0)
+
+
 class PraxisConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -258,6 +268,7 @@ class PraxisConfig(BaseModel):
     gatekeeper: GatekeeperConfig = Field(default_factory=GatekeeperConfig)
     distiller: DistillerConfig = Field(default_factory=DistillerConfig)
     workers: WorkersConfig = Field(default_factory=WorkersConfig)
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
 
     def batch_max_chars(self, context_window_tokens: int | None = None) -> int:
         window = (
@@ -363,6 +374,18 @@ def models_path_for(home: Path) -> Path:
 
 def env_path_for(home: Path) -> Path:
     return home / ".env"
+
+
+def runtime_descriptor_path_for(home: Path) -> Path:
+    return home / "runtime.json"
+
+
+def runtime_lock_path_for(home: Path) -> Path:
+    return home / "runtime.lock"
+
+
+def daemon_log_path_for(home: Path) -> Path:
+    return home / "logs" / "daemon.log"
 
 
 def load_config(home: Path | None = None) -> PraxisConfig:

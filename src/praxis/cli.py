@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,6 +31,7 @@ from praxis.config import (
     backends_dir_for,
     blobs_dir_for,
     config_path_for,
+    daemon_log_path_for,
     decision_boundary_path_for,
     decisions_path_for,
     distill_queue_path_for,
@@ -83,6 +85,15 @@ from praxis.models import (
     discover_local_models,
     render_default_models_toml,
 )
+from praxis.runtime import (
+    DaemonCliClient,
+    DaemonClient,
+    format_uptime,
+    inspect_daemon_status,
+    spawn_daemon_background,
+    stop_running_daemon,
+)
+from praxis.runtime.daemon_entry import build_daemon_for_home
 from praxis.schemas.approval import (
     ActionType,
     ApprovalTicket,
@@ -307,12 +318,48 @@ def _build_approval_queue(
 
 
 @app.callback(invoke_without_command=True)
-def main(ctx: typer.Context) -> None:
-    """Run permanent interactive continuous-stream console when invoked with no subcommand."""
+def main(
+    ctx: typer.Context,
+    attach: Annotated[
+        bool,
+        typer.Option("--attach", help="Require attaching to a running Praxis Kernel Daemon"),
+    ] = False,
+    standalone: Annotated[
+        bool,
+        typer.Option("--standalone", help="Run standalone local REPL without attaching to daemon"),
+    ] = False,
+) -> None:
+    """Attach to the running Praxis Kernel Daemon (or start an interactive standalone console)."""
     if ctx.invoked_subcommand is not None:
         return
+    if attach and standalone:
+        console.print("[bold red]Error:[/bold red] Cannot combine --attach and --standalone.")
+        raise typer.Exit(code=2)
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        if not standalone:
+            dstatus = asyncio.run(inspect_daemon_status(home))
+            if dstatus.running and dstatus.last_error is None:
+                async def _run_attached() -> None:
+                    client = await DaemonClient.connect(home)
+                    cli_attached = DaemonCliClient(
+                        client=client,
+                        console=console,
+                        blob_store=BlobStore(blobs_dir_for(home)),
+                        tz_now=lambda: datetime.now(cfg.timezone.zoneinfo()),
+                    )
+                    await cli_attached.run_repl()
+
+                asyncio.run(_run_attached())
+                return
+            if attach:
+                raise ConfigError(
+                    "Praxis daemon is not running. Start it first with `praxis start`."
+                )
+            console.print(
+                "[dim]提示: Praxis 后台内核未运行，当前以独立前台会话启动"
+                "（如需常驻后台与随时关闭终端不断开任务，请先执行 `praxis start`）。[/dim]"
+            )
         mrouter = _build_model_router(home, cfg)
         projector = Projector(cfg, log_store, state_store, mrouter.for_role("projector"))
         approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
@@ -621,18 +668,43 @@ def status(
         backlog = log_store.count_after(state.last_log_cursor)
         yaml_len = len(dump_state_yaml(state))
         budget = cfg.l1.warn_char_budget
-        active_model_str = _build_model_router(home, cfg).active_summary()
+        daemon_st = asyncio.run(inspect_daemon_status(home))
+        active_model_str = (
+            daemon_st.active_model
+            if (daemon_st.running and daemon_st.active_model)
+            else _build_model_router(home, cfg).active_summary()
+        )
 
         if as_json:
             payload = {
+                "daemon": daemon_st.model_dump(mode="json"),
                 "state": state.model_dump(mode="json"),
                 "unprojected_backlog": backlog,
                 "yaml_chars": yaml_len,
                 "warn_char_budget": budget,
                 "active_model": active_model_str,
             }
-            console.print(json.dumps(payload, ensure_ascii=False, indent=2))
+            typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
             return
+
+        if daemon_st.running:
+            last_sync_s = (
+                daemon_st.last_sync_at.strftime("%H:%M:%S")
+                if daemon_st.last_sync_at is not None
+                else "-"
+            )
+            console.print(
+                f"[bold green]Daemon:[/bold green] RUNNING (pid={daemon_st.pid}, "
+                f"uptime={format_uptime(daemon_st.uptime_sec)}, "
+                f"clients={daemon_st.connected_clients}, "
+                f"workers={len(daemon_st.running_workers)}, "
+                f"last_sync={last_sync_s})  |  [dim]{escape_markup(daemon_st.ipc_address)}[/dim]"
+            )
+        else:
+            console.print(
+                "[bold yellow]Daemon:[/bold yellow] STOPPED  "
+                "[dim](run `praxis start` to launch persistent background kernel)[/dim]"
+            )
 
         console.print(
             f"[bold]Model:[/bold] {escape_markup(active_model_str)}  |  "
@@ -2610,10 +2682,77 @@ def bridge_run_cmd(
         bool,
         typer.Option("--consume", help="Truncate inbox_jsonl after atomic outbox write"),
     ] = False,
+    standalone: Annotated[
+        bool,
+        typer.Option("--standalone", help="Bypass running daemon and process in standalone mode"),
+    ] = False,
 ) -> None:
-    """Process an inbound remote JSONL batch through ChannelRouter with remote_relayed guards."""
+    """Process an inbound remote JSONL batch through the running Daemon (or standalone router)."""
     try:
         home, cfg, log_store, index_db, wiki_reader, state_store = _build_runtime()
+        if not standalone:
+            dstatus = asyncio.run(inspect_daemon_status(home))
+            if dstatus.running and dstatus.last_error is None:
+                from praxis.schemas.channel import (
+                    ChannelInboundEnvelope,
+                    ChannelMeta,
+                    ChannelOutboundEvent,
+                    DigestNoticeEvent,
+                )
+
+                class _DaemonBridgeRouter:
+                    def __init__(self, client: DaemonClient) -> None:
+                        self._client = client
+
+                    async def handle_envelope(
+                        self, envelope: ChannelInboundEnvelope
+                    ) -> list[ChannelOutboundEvent]:
+                        return await self._client.handle_envelope(envelope)
+
+                    def sanitize_outbound(
+                        self, event: ChannelOutboundEvent, meta: ChannelMeta
+                    ) -> ChannelOutboundEvent:
+                        _ = meta
+                        if isinstance(event, DigestNoticeEvent):
+                            return event.model_copy(
+                                update={
+                                    "title": log_store.redact_text(event.title)[:200],
+                                    "items": [log_store.redact_text(i) for i in event.items],
+                                }
+                            )
+                        return event
+
+                async def _run_via_daemon() -> int:
+                    client = await DaemonClient.connect(home)
+                    try:
+                        # Lock this IPC connection to remote_relayed before sending any frames (H2)
+                        await client.subscribe(
+                            ChannelMeta(
+                                channel_id=channel_id,
+                                security_tier="remote_relayed",
+                                owner_verified=False,
+                            )
+                        )
+                        bridge_live = RemoteBridgeChannel(
+                            router=_DaemonBridgeRouter(client),
+                            channel_id=channel_id,
+                            allowed_owner_ids=owner,
+                            remote_allow_host_cmd=False,
+                        )
+                        return await bridge_live.process_jsonl_file(
+                            inbox_jsonl.expanduser().resolve(),
+                            outbox_jsonl.expanduser().resolve(),
+                            consume_inbox=consume,
+                        )
+                    finally:
+                        await client.close()
+
+                count = asyncio.run(_run_via_daemon())
+                console.print(
+                    f"[green]Bridge processed {count} frame(s) via live daemon[/green] "
+                    f"-> {escape_markup(str(outbox_jsonl))}"
+                )
+                return
         mrouter = _build_model_router(home, cfg)
         projector = Projector(cfg, log_store, state_store, mrouter.for_role("projector"))
         approval_queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
@@ -2998,5 +3137,164 @@ def model_discover(
                     f"[dim]Active model remains {escape_markup(cur_active)}; "
                     "run `praxis model use <profile>` to switch.[/dim]"
                 )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("start")
+def daemon_start(
+    foreground: Annotated[
+        bool,
+        typer.Option("--foreground", "-f", help="Run daemon in foreground instead of detaching"),
+    ] = False,
+    no_scheduler: Annotated[
+        bool,
+        typer.Option("--no-scheduler", help="Disable periodic background Source/Recommender ticks"),
+    ] = False,
+    sync_interval: Annotated[
+        int | None,
+        typer.Option("--sync-interval", min=0, help="Override background sync interval (seconds)"),
+    ] = None,
+) -> None:
+    """Start the persistent Praxis Kernel Daemon (zero-port Named Pipe / AF_UNIX IPC)."""
+    try:
+        home = resolve_praxis_home()
+        # Validate config exists before spawning
+        load_config(home)
+        if foreground:
+            from praxis.runtime.daemon_entry import _configure_logging  # pyright: ignore[reportPrivateUsage]
+
+            _configure_logging(daemon_log_path_for(home), foreground=True)
+            daemon = build_daemon_for_home(
+                home=home,
+                scheduler_enabled=not no_scheduler,
+                sync_interval_sec=sync_interval,
+            )
+            console.print(
+                f"[green]Running Praxis daemon in foreground[/green] "
+                f"(ipc={escape_markup(daemon.ipc_address)}). Press Ctrl+C to stop."
+            )
+            try:
+                asyncio.run(daemon.serve())
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Praxis daemon stopped by KeyboardInterrupt.[/yellow]")
+            return
+
+        desc = spawn_daemon_background(
+            home=home,
+            scheduler_enabled=not no_scheduler,
+            sync_interval_sec=sync_interval,
+        )
+        console.print(
+            f"[green]Praxis daemon started[/green] pid={desc.pid} | "
+            f"ipc={escape_markup(desc.ipc_address)} ({desc.ipc_family})\n"
+            f"[dim]Log: {escape_markup(desc.log_file)}\n"
+            "Attach anytime with `praxis`, inspect with `praxis status`, "
+            "or stop with `praxis stop`.[/dim]"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("stop")
+def daemon_stop(
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Force-terminate daemon PID if graceful shutdown times out"),
+    ] = False,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", min=1.0, max=120.0, help="Graceful stop wait timeout (seconds)"),
+    ] = 12.0,
+) -> None:
+    """Gracefully stop the running Praxis Kernel Daemon."""
+    try:
+        home = resolve_praxis_home()
+        stopped, msg = asyncio.run(stop_running_daemon(home, force=force, timeout_sec=timeout))
+        style = "green" if stopped else "yellow"
+        console.print(f"[{style}]{escape_markup(msg)}[/{style}]")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@app.command("restart")
+def daemon_restart(
+    no_scheduler: Annotated[
+        bool,
+        typer.Option("--no-scheduler", help="Disable periodic background Source/Recommender ticks"),
+    ] = False,
+    sync_interval: Annotated[
+        int | None,
+        typer.Option("--sync-interval", min=0, help="Override background sync interval (seconds)"),
+    ] = None,
+) -> None:
+    """Gracefully stop (if running) and restart the persistent Praxis Kernel Daemon."""
+    try:
+        home = resolve_praxis_home()
+        load_config(home)
+        stopped, msg = asyncio.run(stop_running_daemon(home, force=False, timeout_sec=12.0))
+        if stopped:
+            console.print(f"[dim]{escape_markup(msg)}[/dim]")
+        desc = spawn_daemon_background(
+            home=home,
+            scheduler_enabled=not no_scheduler,
+            sync_interval_sec=sync_interval,
+        )
+        console.print(
+            f"[green]Praxis daemon restarted[/green] pid={desc.pid} | "
+            f"ipc={escape_markup(desc.ipc_address)} ({desc.ipc_family})"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+def _tail_file_lines(path: Path, max_lines: int) -> list[str]:
+    """Read last `max_lines` from EOF in bounded chunks without loading huge logs into RAM."""
+    chunk_size = 8192
+    with path.open("rb") as fp:
+        fp.seek(0, 2)
+        pos = fp.tell()
+        buf = bytearray()
+        newline_count = 0
+        while pos > 0 and newline_count <= max_lines:
+            read_sz = min(chunk_size, pos)
+            pos -= read_sz
+            fp.seek(pos)
+            data = fp.read(read_sz)
+            buf[:0] = data
+            newline_count += data.count(b"\n")
+            if len(buf) >= 2 * 1024 * 1024:
+                break
+    return bytes(buf).decode("utf-8", errors="replace").splitlines()[-max_lines:]
+
+
+@app.command("logs")
+def daemon_logs(
+    lines: Annotated[int, typer.Option("--lines", "-n", min=1, max=2000)] = 50,
+    follow: Annotated[bool, typer.Option("--follow", "-f", help="Stream new log lines")] = False,
+) -> None:
+    """View recent lines from the Praxis Kernel Daemon log (~/.praxis/logs/daemon.log)."""
+    try:
+        home = resolve_praxis_home()
+        log_path = daemon_log_path_for(home)
+        if not log_path.is_file():
+            console.print(f"[dim]Daemon log not found yet: {escape_markup(str(log_path))}[/dim]")
+            return
+        for line in _tail_file_lines(log_path, lines):
+            console.print(escape_markup(line))
+        if not follow:
+            return
+        console.print("[dim]--- Following daemon log (Ctrl+C to stop) ---[/dim]")
+        with log_path.open("r", encoding="utf-8", errors="replace") as fp:
+            fp.seek(0, 2)
+            try:
+                while True:
+                    chunk = fp.readline()
+                    if chunk:
+                        console.print(escape_markup(chunk.rstrip("\r\n")))
+                    else:
+                        time.sleep(0.25)
+            except KeyboardInterrupt:
+                return
     except Exception as exc:
         _handle_error(exc)

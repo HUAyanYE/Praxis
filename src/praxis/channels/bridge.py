@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from praxis.channels.router import ChannelRouter
 from praxis.schemas.channel import (
     ChannelInboundEnvelope,
     ChannelInboundEvent,
@@ -21,6 +21,21 @@ from praxis.schemas.channel import (
 from praxis.storage.atomic import atomic_write_text, file_lock
 
 MAX_BRIDGE_INBOX_BYTES = 2 * 1024 * 1024  # 2 MiB batch cap
+
+
+class BridgeRouterProtocol(Protocol):
+    """Minimal routing interface needed by RemoteBridgeChannel (local or IPC Daemon)."""
+
+    async def handle_envelope(
+        self,
+        envelope: ChannelInboundEnvelope,
+    ) -> list[ChannelOutboundEvent]: ...
+
+    def sanitize_outbound(
+        self,
+        event: ChannelOutboundEvent,
+        meta: ChannelMeta,
+    ) -> ChannelOutboundEvent: ...
 
 
 class RemoteBridgeFrame(BaseModel):
@@ -42,7 +57,7 @@ class RemoteBridgeChannel:
     def __init__(
         self,
         *,
-        router: ChannelRouter,
+        router: BridgeRouterProtocol,
         channel_id: str = "mobile_bridge",
         allowed_owner_ids: Iterable[str] = (),
         remote_allow_host_cmd: bool = False,

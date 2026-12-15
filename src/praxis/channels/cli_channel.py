@@ -364,6 +364,31 @@ class CliChannel:
                 )
             return True
 
+        if cmd == "/handoff":
+            parts = arg_rest.split()
+            release = "--release" in parts
+            pos = [p for p in parts if not p.startswith("--")]
+            if not pos:
+                self.console.print(
+                    "[yellow]用法:[/yellow] `/handoff <目标channel_id> [target] [--release]`"
+                )
+                return True
+            events = await self.router.handle_envelope(
+                ChannelInboundEnvelope(
+                    meta=self.meta,
+                    event=ControlActionEvent(
+                        action="handoff",
+                        args={
+                            "to_channel": pos[0],
+                            "target": pos[1] if len(pos) >= 2 else "",
+                            "release": release,
+                        },
+                    ),
+                )
+            )
+            self.render_events(events)
+            return True
+
         if cmd == "/followup":
             parts = arg_rest.split(maxsplit=1)
             if len(parts) < 2 or not parts[1].strip():

@@ -487,6 +487,140 @@ class ChannelRouter:
         self._persist_state()
         return canonical
 
+    def handoff_target(
+        self,
+        *,
+        from_meta: ChannelMeta,
+        to_channel_id: str,
+        target: str | None = None,
+        release: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[str, bool, int]:
+        """Transfer a worker/main session focus and live bg notifications to another channel.
+
+        Returns `(canonical_target, transferred_running_task, moved_queued_events)`.
+        """
+        if not from_meta.owner_verified:
+            raise ValueError("Only owner-verified channels can initiate a handoff.")
+        dest = to_channel_id.strip()
+        if not dest or not re.match(r"^[a-zA-Z0-9._:-]{1,64}$", dest):
+            raise ValueError(
+                f"Invalid destination channel_id {to_channel_id!r} "
+                "(expected 1..64 chars of [a-zA-Z0-9._:-])."
+            )
+        if dest == from_meta.channel_id:
+            raise ValueError("Destination channel must differ from the current channel.")
+
+        ts = now or self.now()
+        if target is not None and target.strip():
+            canonical = self.switch_target(dest, target)
+        else:
+            current = self.get_active_target(from_meta.channel_id)
+            canonical = self.switch_target(dest, current)
+
+        if release and from_meta.channel_id != dest:
+            self.targets_by_channel[from_meta.channel_id] = "main"
+            self._persist_state()
+
+        transferred_running = False
+        moved_queued = 0
+        summary_items: list[str] = [
+            f"From: {from_meta.channel_id} -> {dest}",
+            f"Target: {canonical}",
+        ]
+        # Fail-closed remote sanitization for events queued into another channel
+        dest_safe_meta = ChannelMeta(
+            channel_id=dest,
+            security_tier="remote_relayed",
+            owner_verified=True,
+        )
+
+        if canonical.startswith("worker:"):
+            tid = canonical.removeprefix("worker:")
+            info = get_worktree_info(self.engine.config.workers.worktrees_root, tid)
+            summary_items.append(
+                f"Worktree: {info.branch_name} (repo={info.repo_root.name}, "
+                f"changed_files={len(info.changed_files)})"
+            )
+            bg_entry = self._bg_tasks.get(tid)
+            if bg_entry is not None:
+                _old_cid, bg_task = bg_entry
+                if not bg_task.done():
+                    self._bg_tasks[tid] = (dest, bg_task)
+                    transferred_running = True
+                    summary_items.append(
+                        "Live background task: RUNNING (completion notice transferred to you)."
+                    )
+            else:
+                summary_items.append("Live background task: idle (ready for your next followup).")
+
+            # Move any already-queued completion notices for this task to dest channel
+            src_queue = self._completed_events.get(from_meta.channel_id, [])
+            if src_queue:
+                remaining: list[ChannelOutboundEvent] = []
+                dest_bucket = self._completed_events.setdefault(dest, [])
+                for ev_item in src_queue:
+                    if isinstance(ev_item, WorkerStatusEvent) and ev_item.task_id == tid:
+                        dest_bucket.append(self.sanitize_outbound(ev_item, dest_safe_meta))
+                        moved_queued += 1
+                    else:
+                        remaining.append(ev_item)
+                self._completed_events[from_meta.channel_id] = remaining
+
+            # Attach brief recent transcript excerpt if available
+            transcript_path = self.engine.log_store.transcripts_dir / f"{tid}.md"
+            if transcript_path.is_file():
+                try:
+                    raw_t = transcript_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_t:
+                        excerpt = raw_t[-360:].replace("\r\n", "\n")
+                        summary_items.append(f"Recent transcript tail:\n{excerpt}")
+                except OSError:
+                    pass
+        else:
+            summary_items.append(
+                f"Main continuous session (turns_in_epoch={self.engine.user_turns_in_epoch})."
+            )
+            for msg in reversed(self.engine.messages):
+                raw_content = str(msg.get("content") or "").strip()
+                if msg.get("role") in ("user", "assistant") and raw_content:
+                    snippet = raw_content[:240]
+                    summary_items.append(f"Last {msg['role']} message: {snippet}")
+                    break
+
+        handoff_card = self.sanitize_outbound(
+            DigestNoticeEvent(
+                title=f"Session Handoff ({canonical})",
+                items=summary_items,
+            ),
+            dest_safe_meta,
+        )
+        self._completed_events.setdefault(dest, []).append(handoff_card)
+
+        self.engine.log_store.append(
+            LogEvent(
+                id=new_ulid(ts),
+                ts=ts,
+                kind="system_audit",
+                trust="derived",
+                payload=SystemAuditPayload(
+                    action="channel_handoff",
+                    detail=(
+                        f"{from_meta.channel_id} -> {dest} target={canonical} "
+                        f"running_transferred={transferred_running} moved_events={moved_queued} "
+                        f"release={release}"
+                    ),
+                    related_ids=(
+                        [canonical.removeprefix("worker:")]
+                        if canonical.startswith("worker:")
+                        else []
+                    ),
+                ),
+            ),
+            force=True,
+        )
+        return canonical, transferred_running, moved_queued
+
     # ------------------------------------------------------------------
     # Proactive Startup Refresh & Background Worker Notifications
     # ------------------------------------------------------------------
@@ -687,11 +821,21 @@ class ChannelRouter:
         self._bg_tasks[resolved_tid] = (meta.channel_id, task)
 
         def _on_done(done_task: asyncio.Task[list[ChannelOutboundEvent]]) -> None:
-            self._bg_tasks.pop(resolved_tid, None)
+            entry = self._bg_tasks.pop(resolved_tid, None)
             if resolved_tid in self._explicitly_cancelled:
                 self._explicitly_cancelled.discard(resolved_tid)
                 return
-            bucket = self._completed_events.setdefault(meta.channel_id, [])
+            owner_cid = entry[0] if entry is not None else meta.channel_id
+            owner_meta = (
+                meta
+                if owner_cid == meta.channel_id
+                else ChannelMeta(
+                    channel_id=owner_cid,
+                    security_tier="remote_relayed",
+                    owner_verified=True,
+                )
+            )
+            bucket = self._completed_events.setdefault(owner_cid, [])
             if done_task.cancelled():
                 bucket.append(
                     self.emit_background_worker_event(
@@ -701,7 +845,7 @@ class ChannelRouter:
                             phase="cancelled",
                             summary="Background worker task was cancelled.",
                         ),
-                        meta=meta,
+                        meta=owner_meta,
                     )
                 )
                 return
@@ -715,15 +859,15 @@ class ChannelRouter:
                             phase="failed",
                             summary=f"Background worker crashed ({type(exc).__name__}): {exc}",
                         ),
-                        meta=meta,
+                        meta=owner_meta,
                     )
                 )
                 return
             for item in done_task.result():
                 if isinstance(item, WorkerStatusEvent):
-                    bucket.append(self.emit_background_worker_event(item, meta=meta))
+                    bucket.append(self.emit_background_worker_event(item, meta=owner_meta))
                 else:
-                    bucket.append(self.sanitize_outbound(item, meta))
+                    bucket.append(self.sanitize_outbound(item, owner_meta))
 
         task.add_done_callback(_on_done)
 
@@ -1434,6 +1578,29 @@ class ChannelRouter:
                     items=[f"Channel {meta.channel_id} focus -> {switched}"],
                 )
             ]
+
+        if ev.action == "handoff":
+            to_channel = str(ev.args.get("to_channel") or "").strip()
+            target_raw = str(ev.args.get("target") or "").strip() or None
+            release_flag = _parse_bool_arg(ev.args.get("release"), default=False)
+            try:
+                canonical, transferred_running, moved_queued = self.handoff_target(
+                    from_meta=meta,
+                    to_channel_id=to_channel,
+                    target=target_raw,
+                    release=release_flag,
+                    now=now,
+                )
+            except (PraxisError, ValueError) as exc:
+                return [DigestNoticeEvent(title="Handoff Failed", items=[str(exc)])]
+            details = [
+                f"Handed off {canonical} -> channel {to_channel!r}.",
+                f"Running task transferred: {'yes' if transferred_running else 'no'} "
+                f"| queued notices moved: {moved_queued}",
+            ]
+            if release_flag:
+                details.append(f"Channel {meta.channel_id} focus reset -> main.")
+            return [DigestNoticeEvent(title="Session Handed Off", items=details)]
 
         if ev.action == "list_approvals":
             target_id_raw = str(ev.args.get("approval_id") or "").strip()

@@ -27,6 +27,7 @@ ControlActionKind = Literal[
     "cancel_action",
     "list_models",
     "switch_model",
+    "handoff",
 ]
 WorkerEventPhase = Literal[
     "started",
