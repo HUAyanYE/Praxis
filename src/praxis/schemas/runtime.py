@@ -55,6 +55,9 @@ class RuntimeDescriptor(BaseModel):
     ipc_address: str = Field(min_length=1, max_length=512)
     ipc_family: IpcFamily
     auth_token: str = Field(min_length=32, max_length=128)
+    local_role_token: str = Field(default="", max_length=128)
+    mobile_e2ee_role_token: str = Field(default="", max_length=128)
+    remote_bridge_role_token: str = Field(default="", max_length=128)
     home: str = Field(min_length=1, max_length=1024)
     log_file: str = Field(min_length=1, max_length=1024)
     version: str = Field(default="0.1.0", max_length=64)
@@ -120,6 +123,7 @@ class IpcRequest(BaseModel):
     jit_ticket_id: str | None = None
     jit_approved: bool | None = None
     target_req_id: str | None = None
+    role_token: str | None = Field(default=None, max_length=128)
     force: bool = False
 
 

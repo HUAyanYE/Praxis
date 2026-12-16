@@ -11,11 +11,14 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from praxis.errors import SandboxError
+from praxis.errors import PathTraversalError, SandboxError
 from praxis.schemas.log import LogEvent, SystemAuditPayload
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
+from praxis.storage.path_guard import safe_resolve_under
 from praxis.workers.external_cli import collect_worktree_git_evidence
+
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
 
 
 class WorktreeInfo(BaseModel):
@@ -125,6 +128,16 @@ def list_worktrees(
     return results
 
 
+def _assert_managed_worktree_branch(info: WorktreeInfo) -> None:
+    """Enforce H6: only merge or delete the exact `praxis/<task_id>` branch owned by Praxis."""
+    expected = f"praxis/{info.task_id}"
+    if info.branch_name != expected:
+        raise SandboxError(
+            f"Worktree {info.task_id} is on unmanaged branch {info.branch_name!r} "
+            f"(expected {expected!r}). Refusing to merge or delete user branch."
+        )
+
+
 def get_worktree_info(
     worktrees_root: Path,
     task_id: str,
@@ -132,9 +145,16 @@ def get_worktree_info(
     paused_task_ids: set[str] | None = None,
 ) -> WorktreeInfo:
     clean_id = task_id.strip()
-    if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+    if not clean_id or not _SAFE_TASK_ID_RE.match(clean_id):
         raise SandboxError(f"Invalid worktree task_id: {task_id!r}")
-    wt_path = worktrees_root.expanduser().resolve() / clean_id
+    try:
+        wt_path, _ = safe_resolve_under(
+            worktrees_root,
+            clean_id,
+            require_single_segment=True,
+        )
+    except PathTraversalError as exc:
+        raise SandboxError(f"Invalid worktree task_id {task_id!r}: {exc}") from exc
     if not wt_path.is_dir():
         raise SandboxError(f"Worktree not found for task_id={clean_id!r} at {wt_path}")
     repo_root = _resolve_parent_repo(wt_path)
@@ -224,6 +244,7 @@ def merge_worktree(
 ) -> MergeWorktreeResult:
     """Preflight, merge `praxis/<task_id>` into clean main repo, audit, and clean up worktree."""
     info = get_worktree_info(worktrees_root, task_id)
+    _assert_managed_worktree_branch(info)
 
     # 1. Hard check: main repository working tree MUST be clean
     main_status = _git(info.repo_root, ["status", "--porcelain"])
@@ -329,10 +350,11 @@ def merge_worktree(
     with contextlib.suppress(Exception):
         index_db.upsert(audit_ev)
 
-    # 7. Clean up worktree and temporary branch
+    # 7. Clean up worktree and temporary Praxis-managed branch ONLY (H6)
     _git(info.repo_root, ["worktree", "remove", "--force", str(info.worktree_path)])
     _git(info.repo_root, ["worktree", "prune"])
-    _git(info.repo_root, ["branch", "-D", info.branch_name])
+    if info.branch_name == f"praxis/{info.task_id}":
+        _git(info.repo_root, ["branch", "-D", info.branch_name])
 
     return MergeWorktreeResult(
         task_id=info.task_id,

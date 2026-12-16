@@ -82,7 +82,8 @@ def render_default_models_toml() -> str:
     """Render clean provider-agnostic ~/.praxis/models.toml starter template."""
     return """# Praxis Pluggable Model Plane (~/.praxis/models.toml)
 # Freely swap cloud APIs or local inference servers (Ollama / LM Studio / vLLM / llama.cpp).
-# Put API keys in your shell env OR ~/.praxis/.env (never leaked to external workers).
+# Put API keys in `praxis secret set <KEY>` (DPAPI on Windows), shell env, or ~/.praxis/.env
+# (not injected into worker env vars; for OS-level disk isolation use a containerized worker).
 # Quick commands:
 #   praxis model discover --register   # Auto-detect running local Ollama / LM Studio models
 #   praxis model add my_api --provider openai_compat --base-url ... --model ... --api-key-env ...

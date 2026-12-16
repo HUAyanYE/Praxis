@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from datetime import datetime
 from typing import Annotated, Literal
@@ -205,8 +206,9 @@ def compute_ticket_hash(
     tainted: bool,
     expires_at: datetime,
     task_id: str | None,
+    hmac_key: bytes | None = None,
 ) -> str:
-    """Compute canonical SHA-256 locking action_payload and immutable ticket metadata."""
+    """Compute canonical digest locking action_payload & metadata (keyed HMAC when hmac_key set)."""
     envelope = {
         "action_payload": payload.model_dump(mode="json"),
         "preview": preview,
@@ -219,8 +221,11 @@ def compute_ticket_hash(
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
-    )
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    ).encode("utf-8")
+    if hmac_key is not None:
+        digest = hmac.new(hmac_key, canonical, hashlib.sha256).hexdigest()
+        return f"hmac-sha256:{digest}"
+    digest = hashlib.sha256(canonical).hexdigest()
     return f"sha256:{digest}"
 
 

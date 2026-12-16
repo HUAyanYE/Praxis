@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from praxis.config import runtime_descriptor_path_for
 from praxis.errors import ConfigError, PraxisError
@@ -56,9 +57,11 @@ class DaemonClient:
         *,
         descriptor: RuntimeDescriptor,
         conn: AsyncIpcConnection,
+        role_token: str | None = None,
     ) -> None:
         self.descriptor = descriptor
         self._conn = conn
+        self._role_token = role_token
         self._pending: dict[str, _PendingCall] = {}
         self._push_queue: list[ChannelOutboundEvent] = []
         self._stop_event = threading.Event()
@@ -72,6 +75,8 @@ class DaemonClient:
         home: Path,
         *,
         timeout_sec: float = 3.0,
+        role: Literal["local", "mobile_e2ee", "remote_bridge"] = "local",
+        role_token: str | None = None,
     ) -> DaemonClient:
         resolved_home = home.expanduser().resolve()
         desc = load_runtime_descriptor(resolved_home)
@@ -86,7 +91,15 @@ class DaemonClient:
             auth_token=desc.auth_token,
             timeout_sec=timeout_sec,
         )
-        client = cls(descriptor=desc, conn=conn)
+        effective_role_tok = role_token
+        if effective_role_tok is None:
+            if role == "local":
+                effective_role_tok = desc.local_role_token or None
+            elif role == "mobile_e2ee":
+                effective_role_tok = desc.mobile_e2ee_role_token or None
+            else:
+                effective_role_tok = desc.remote_bridge_role_token or None
+        client = cls(descriptor=desc, conn=conn, role_token=effective_role_tok)
         client._reader_task = asyncio.create_task(client._recv_loop())
         return client
 
@@ -236,6 +249,7 @@ class DaemonClient:
                 kind="subscribe",
                 channel_id=meta.channel_id,
                 meta=meta,
+                role_token=self._role_token,
             ),
             timeout_sec=5.0,
         )
@@ -271,6 +285,7 @@ class DaemonClient:
                 kind="startup_refresh",
                 channel_id=meta.channel_id,
                 meta=meta,
+                role_token=self._role_token,
             ),
             timeout_sec=120.0,
         )
@@ -292,6 +307,7 @@ class DaemonClient:
                 kind="envelope",
                 channel_id=envelope.meta.channel_id,
                 envelope=envelope,
+                role_token=self._role_token,
             ),
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
@@ -310,6 +326,7 @@ class DaemonClient:
                 kind="submit_bg_relay",
                 channel_id=envelope.meta.channel_id,
                 envelope=envelope,
+                role_token=self._role_token,
             ),
             timeout_sec=15.0,
         )
@@ -324,7 +341,12 @@ class DaemonClient:
 
     async def request_shutdown(self, *, force: bool = False) -> str:
         frame = await self._rpc(
-            IpcRequest(req_id=uuid.uuid4().hex[:12], kind="shutdown", force=force),
+            IpcRequest(
+                req_id=uuid.uuid4().hex[:12],
+                kind="shutdown",
+                role_token=self._role_token,
+                force=force,
+            ),
             timeout_sec=5.0,
         )
         return frame.detail or "Shutdown requested."

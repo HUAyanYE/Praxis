@@ -35,18 +35,19 @@ ActionExecutor = Callable[[ApprovalTicket], str]
 RejectHook = Callable[[ApprovalTicket], None]
 
 
-def _ticket_hash(ticket: ApprovalTicket) -> str:
+def _ticket_hash(ticket: ApprovalTicket, *, hmac_key: bytes | None = None) -> str:
     return compute_ticket_hash(
         ticket.action_payload,
         preview=ticket.preview,
         tainted=ticket.tainted,
         expires_at=ticket.expires_at,
         task_id=ticket.task_id,
+        hmac_key=hmac_key,
     )
 
 
 class ApprovalQueue:
-    """Main-process deterministic approval queue with SHA-256 anti-TOCTOU verification."""
+    """Main-process deterministic approval queue with keyed-HMAC anti-TOCTOU verification."""
 
     def __init__(
         self,
@@ -58,6 +59,7 @@ class ApprovalQueue:
         default_ttl_hours: int = 12,
         executors: Mapping[ActionType, ActionExecutor] | None = None,
         reject_hooks: Mapping[ActionType, RejectHook] | None = None,
+        hmac_key: bytes | None = None,
     ) -> None:
         self.approvals_path = approvals_path
         self.log_store = log_store
@@ -66,6 +68,7 @@ class ApprovalQueue:
         self.default_ttl_hours = default_ttl_hours
         self._executors: dict[ActionType, ActionExecutor] = dict(executors or {})
         self._reject_hooks: dict[ActionType, RejectHook] = dict(reject_hooks or {})
+        self.hmac_key = hmac_key
 
     def register_executor(self, action_type: ActionType, executor: ActionExecutor) -> None:
         self._executors[action_type] = executor
@@ -150,6 +153,7 @@ class ApprovalQueue:
                 tainted=tainted,
                 expires_at=expires_at,
                 task_id=task_id,
+                hmac_key=self.hmac_key,
             ),
             preview=preview,
             reason=reason[:300],
@@ -216,7 +220,7 @@ class ApprovalQueue:
                     f"Approval {approval_id!r} expired at {ticket.expires_at.isoformat()}."
                 )
 
-            recomputed_hash = _ticket_hash(ticket)
+            recomputed_hash = _ticket_hash(ticket, hmac_key=self.hmac_key)
             if not hmac.compare_digest(recomputed_hash, ticket.payload_hash):
                 raise ApprovalTamperedError(
                     f"Payload hash mismatch for {approval_id!r}: "
@@ -329,7 +333,7 @@ class ApprovalQueue:
                     f"Approval {approval_id!r} expired at {ticket.expires_at.isoformat()}."
                 )
 
-            recomputed_hash = _ticket_hash(ticket)
+            recomputed_hash = _ticket_hash(ticket, hmac_key=self.hmac_key)
             if not hmac.compare_digest(recomputed_hash, ticket.payload_hash):
                 raise ApprovalTamperedError(
                     f"Payload hash mismatch for {approval_id!r}: "

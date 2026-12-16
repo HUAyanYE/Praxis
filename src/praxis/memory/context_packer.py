@@ -217,12 +217,12 @@ def pack_worker_context(
         l1_view = render_l1_view(state_l1, warn_char_budget=warn_char_budget).strip()
         sections.append(f"## [L1 Active State Snapshot]\n```yaml\n{l1_view}\n```")
 
-        for rel in context_files or []:
-            try:
-                body = wiki_reader.read_file(rel)
-                sections.append(f"## [Referenced Context: {rel}]\n{body.strip()}")
-            except Exception:
-                continue
+    for rel in context_files or []:
+        try:
+            body = wiki_reader.read_file(rel)
+            sections.append(f"## [Referenced Context: {rel}]\n{body.strip()}")
+        except Exception:
+            continue
 
     sections.append(f"## [Task Spec]\n{spec.strip()}")
     return "\n\n---\n\n".join(sections) + "\n"

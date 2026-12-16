@@ -611,6 +611,7 @@ class WorkerRunner:
                 )
             wt_path = existing_worktree_path
         else:
+            # H3: Strip 00-Me/ private profile & full L1 from external CLI worktrees by default
             context_md = pack_worker_context(
                 wiki_reader=self.wiki_reader,
                 state_l1=state_l1,
@@ -623,6 +624,7 @@ class WorkerRunner:
                 skill_mount_dir=backend_cfg.skill_mount_dir,
                 skill_dir_prefix=backend_cfg.skill_dir_prefix,
                 context_files=invocation.context_files,
+                include_local_private_context=False,
                 warn_char_budget=self.config.l1.warn_char_budget,
             )
             lease = prepare_worktree_native(

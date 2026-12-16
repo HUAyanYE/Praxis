@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 from collections.abc import Iterable
 from pathlib import Path
@@ -38,6 +41,25 @@ class BridgeRouterProtocol(Protocol):
     ) -> ChannelOutboundEvent: ...
 
 
+def compute_bridge_frame_mac(
+    secret: str,
+    sender_id: str,
+    event: ChannelInboundEvent,
+) -> str:
+    """Compute URL-safe base64 HMAC-SHA256 authenticating `(sender_id, event)` (H7)."""
+    canonical = json.dumps(
+        {
+            "sender_id": sender_id.strip(),
+            "event": event.model_dump(mode="json"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
 class RemoteBridgeFrame(BaseModel):
     """Inbound JSONL frame from a remote IM / mobile relay bridge."""
 
@@ -45,13 +67,17 @@ class RemoteBridgeFrame(BaseModel):
 
     sender_id: str = Field(min_length=1, max_length=120)
     event: ChannelInboundEvent
+    mac_b64: str | None = Field(default=None, max_length=128)
 
 
 class RemoteBridgeChannel:
-    """Lightweight JSONL file/stream bridge with strict owner whitelist and remote_relayed tier.
+    """Lightweight JSONL file/stream bridge with owner whitelist and remote_relayed tier.
 
-    Inbound JSON frames can NEVER spoof `security_tier`, `owner_verified`, `supports_local_tty`,
-    or `remote_allow_host_cmd` — all security metadata is stamped authoritatively by this adapter.
+    Inbound JSON frames can NEVER spoof `security_tier`, `supports_local_tty`, or
+    `remote_allow_host_cmd` — those metadata fields are stamped authoritatively by this adapter.
+    When `hmac_secret` is configured (H7), `owner_verified` also requires a valid HMAC-SHA256
+    `mac_b64` over `(sender_id, event)`; without `hmac_secret`, `sender_id` relies on the trusted
+    upstream bridge script writing the inbox file.
     """
 
     def __init__(
@@ -62,16 +88,27 @@ class RemoteBridgeChannel:
         allowed_owner_ids: Iterable[str] = (),
         remote_allow_host_cmd: bool = False,
         downgrade_unverified_to_signal: bool = True,
+        hmac_secret: str | None = None,
     ) -> None:
         self.router = router
         self.channel_id = channel_id
         self.allowed_owner_ids = {s.strip() for s in allowed_owner_ids if s.strip()}
         self.remote_allow_host_cmd = remote_allow_host_cmd
         self.downgrade_unverified_to_signal = downgrade_unverified_to_signal
+        self.hmac_secret = (hmac_secret or "").strip() or None
 
-    def build_meta(self, sender_id: str) -> ChannelMeta:
+    def build_meta(
+        self,
+        sender_id: str,
+        *,
+        mac_verified: bool = True,
+    ) -> ChannelMeta:
         clean_sender = sender_id.strip()
-        verified = bool(clean_sender and clean_sender in self.allowed_owner_ids)
+        verified = bool(
+            clean_sender
+            and clean_sender in self.allowed_owner_ids
+            and mac_verified
+        )
         return ChannelMeta(
             channel_id=self.channel_id,
             security_tier="remote_relayed",
@@ -84,14 +121,19 @@ class RemoteBridgeChannel:
         )
 
     def _safe_error_event(self, title: str, detail: str) -> DigestNoticeEvent:
-        meta = self.build_meta("")
+        meta = self.build_meta("", mac_verified=False)
         ev = DigestNoticeEvent(title=title, items=[detail])
         sanitized = self.router.sanitize_outbound(ev, meta)
         assert isinstance(sanitized, DigestNoticeEvent)
         return sanitized
 
     async def handle_frame(self, frame: RemoteBridgeFrame) -> list[ChannelOutboundEvent]:
-        meta = self.build_meta(frame.sender_id)
+        mac_ok = True
+        if self.hmac_secret is not None:
+            expected = compute_bridge_frame_mac(self.hmac_secret, frame.sender_id, frame.event)
+            provided = (frame.mac_b64 or "").strip()
+            mac_ok = bool(provided and hmac.compare_digest(expected, provided))
+        meta = self.build_meta(frame.sender_id, mac_verified=mac_ok)
         # Defense-in-depth (H2): remote JSON frames cannot supply host-local file paths
         if isinstance(frame.event, (UserMessageEvent, WorkerRelayInputEvent)) and any(
             att.kind != "url" for att in frame.event.attachments
