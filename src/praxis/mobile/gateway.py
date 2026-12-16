@@ -868,11 +868,14 @@ class MobileE2EEGateway:
         try:
             while not self._stop_event.is_set():
                 try:
+                    # Connect directly to self-hosted Relay (proxy=None prevents crashes when
+                    # Windows toggles a local SOCKS5 system proxy without python-socks).
                     async with websockets.connect(
                         self.relay_url,
                         max_size=MAX_RELAY_WS_MESSAGE_BYTES,
                         ping_interval=25,
                         ping_timeout=15,
+                        proxy=None,
                     ) as ws:
                         self._ws = ws
                         backoff = 1.0
