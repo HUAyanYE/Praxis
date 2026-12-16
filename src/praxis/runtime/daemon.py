@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import logging
 import os
 import signal
@@ -53,6 +54,7 @@ from praxis.schemas.runtime import (
     RuntimeDescriptor,
 )
 from praxis.storage.atomic import atomic_write_text, file_lock
+from praxis.storage.host_security import harden_file_permissions
 from praxis.storage.log_store import new_ulid
 
 logger = logging.getLogger("praxis.daemon")
@@ -173,7 +175,9 @@ class _ConnectedClient:
     channel_id: str = "pc_cli"
     subscribed: bool = False
     meta: ChannelMeta | None = None
+    max_allowed_tier: ChannelSecurityTier = "remote_relayed"
     bound_tier: ChannelSecurityTier | None = None
+    bound_owner_verified: bool | None = None
     pending_jit: dict[str, asyncio.Future[bool]] = field(
         default_factory=dict[str, asyncio.Future[bool]]
     )
@@ -208,6 +212,9 @@ class PraxisDaemon:
         self.ipc_address = ipc_address or default_addr
         self.ipc_family: IpcFamily = default_family
         self.auth_token = generate_auth_token()
+        self.local_role_token = generate_auth_token()
+        self.mobile_e2ee_role_token = generate_auth_token()
+        self.remote_bridge_role_token = generate_auth_token()
         self.log_file = daemon_log_path_for(self.home)
 
         self.started_at: datetime | None = None
@@ -223,6 +230,8 @@ class PraxisDaemon:
         self._server: AsyncIpcServer | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
         self._bg_pusher_task: asyncio.Task[None] | None = None
+        self._gateway_task: asyncio.Task[None] | None = None
+        self._gateway: Any = None
         self._descriptor_written = False
 
     def _now(self) -> datetime:
@@ -316,13 +325,14 @@ class PraxisDaemon:
                 ipc_address=self.ipc_address,
                 ipc_family=self.ipc_family,
                 auth_token=self.auth_token,
+                local_role_token=self.local_role_token,
+                mobile_e2ee_role_token=self.mobile_e2ee_role_token,
+                remote_bridge_role_token=self.remote_bridge_role_token,
                 home=str(self.home),
                 log_file=str(self.log_file),
             )
             atomic_write_text(desc_path, desc.model_dump_json(indent=2) + "\n")
-            if sys.platform != "win32":
-                with contextlib.suppress(OSError):
-                    os.chmod(desc_path, 0o600)
+            harden_file_permissions(desc_path)
             self._descriptor_written = True
             return server
 
@@ -351,20 +361,58 @@ class PraxisDaemon:
                 force=True,
             )
 
+    def _apply_role_token(self, client: _ConnectedClient, role_token: str | None) -> None:
+        """Bind connection ceiling tier from a daemon-issued role token (C1, before lock)."""
+        if not role_token or client.bound_tier is not None:
+            return
+        tok = role_token.strip()
+        if hmac.compare_digest(tok, self.local_role_token):
+            client.max_allowed_tier = "local_trusted"
+        elif hmac.compare_digest(tok, self.mobile_e2ee_role_token):
+            client.max_allowed_tier = "remote_e2ee_owned"
+        elif hmac.compare_digest(tok, self.remote_bridge_role_token):
+            client.max_allowed_tier = "remote_relayed"
+
     @staticmethod
     def _enforce_client_tier(
         client: _ConnectedClient,
         meta: ChannelMeta,
     ) -> ChannelMeta:
-        """Bind connection tier monotonically: once remote_relayed, never escalate (H2)."""
+        """Bind connection tier & owner_verified monotonically within role ceiling (C1/H2)."""
+        rank: dict[ChannelSecurityTier, int] = {
+            "remote_relayed": 0,
+            "remote_e2ee_owned": 1,
+            "local_trusted": 2,
+        }
+        ceiling = client.bound_tier if client.bound_tier is not None else client.max_allowed_tier
+        effective_tier = meta.security_tier
+        downgraded = False
+        if rank[effective_tier] > rank[ceiling]:
+            effective_tier = ceiling
+            downgraded = True
+
         if client.bound_tier is None:
-            client.bound_tier = meta.security_tier
-        elif client.bound_tier == "remote_relayed" and meta.security_tier != "remote_relayed":
+            client.bound_tier = effective_tier
+
+        effective_owner = False if downgraded else meta.owner_verified
+        if client.bound_owner_verified is None:
+            client.bound_owner_verified = effective_owner
+        elif not client.bound_owner_verified:
+            effective_owner = False
+
+        if (
+            effective_tier != meta.security_tier
+            or effective_owner != meta.owner_verified
+            or downgraded
+        ):
             return meta.model_copy(
                 update={
-                    "security_tier": "remote_relayed",
-                    "supports_local_tty": False,
-                    "remote_allow_host_cmd": False,
+                    "security_tier": effective_tier,
+                    "owner_verified": effective_owner,
+                    "supports_local_tty": (
+                        False if effective_tier != "local_trusted" else meta.supports_local_tty
+                    ),
+                    "remote_allow_host_cmd": False if downgraded else meta.remote_allow_host_cmd,
                 }
             )
         return meta
@@ -396,7 +444,12 @@ class PraxisDaemon:
                 owner_verified=False,
             )
             sanitized = [self.router.sanitize_outbound(ev, meta) for ev in events]
-            frame = IpcFrame(req_id=None, kind="push_events", events=sanitized)
+            frame = IpcFrame(
+                req_id=None,
+                kind="push_events",
+                events=sanitized,
+                client_state=self.client_state_snapshot(client.channel_id),
+            )
             try:
                 await asyncio.wait_for(client.conn.send_model(frame), timeout=2.0)
                 return None
@@ -532,6 +585,10 @@ class PraxisDaemon:
                         break
                     continue
 
+                # Bind role capability token if presented before connection tier is locked (C1)
+                if req.role_token:
+                    self._apply_role_token(client, req.role_token)
+
                 if req.kind == "subscribe":
                     sub_meta = req.meta or ChannelMeta(
                         channel_id=req.channel_id,
@@ -561,7 +618,7 @@ class PraxisDaemon:
                 if req.kind == "get_state":
                     target_cid = (
                         client.channel_id
-                        if client.bound_tier == "remote_relayed"
+                        if client.bound_tier != "local_trusted"
                         else req.channel_id
                     )
                     if not await self._safe_send(
@@ -577,7 +634,7 @@ class PraxisDaemon:
 
                 if req.kind == "drain_bg":
                     if (
-                        client.bound_tier == "remote_relayed"
+                        client.bound_tier != "local_trusted"
                         and req.channel_id != client.channel_id
                     ):
                         await self._safe_send(
@@ -585,7 +642,7 @@ class PraxisDaemon:
                             IpcFrame(
                                 req_id=req.req_id,
                                 kind="error",
-                                error="remote_relayed clients cannot drain another channel.",
+                                error=f"{client.bound_tier} clients cannot drain another channel.",
                             ),
                         )
                         continue
@@ -608,13 +665,20 @@ class PraxisDaemon:
                     continue
 
                 if req.kind == "shutdown":
-                    if client.bound_tier == "remote_relayed":
+                    can_shutdown = (
+                        client.max_allowed_tier == "local_trusted"
+                        and client.bound_tier in (None, "local_trusted")
+                    )
+                    if not can_shutdown:
+                        tier_label = client.bound_tier or client.max_allowed_tier
                         await self._safe_send(
                             conn,
                             IpcFrame(
                                 req_id=req.req_id,
                                 kind="error",
-                                error="remote_relayed clients are not permitted to stop daemon.",
+                                error=(
+                                    f"{tier_label} clients are not permitted to stop daemon."
+                                ),
                             ),
                         )
                         continue
@@ -894,11 +958,38 @@ class PraxisDaemon:
             self._bg_pusher_task = asyncio.create_task(self._bg_pusher_loop())
             self._scheduler_task = asyncio.create_task(self._scheduler_loop())
 
+            # Auto-start outbound E2EE Mobile Gateway if [mobile].relay_url is configured!
+            relay_url = self.config.mobile.relay_url.strip()
+            if relay_url:
+                try:
+                    from praxis.config import env_path_for
+                    from praxis.mobile.gateway import MobileE2EEGateway
+                    from praxis.models.secrets import SecretResolver
+
+                    relay_token = SecretResolver(env_path_for(self.home)).get_optional(
+                        self.config.mobile.relay_host_token_env
+                    )
+                    gw = MobileE2EEGateway(
+                        home=self.home,
+                        config=self.config,
+                        relay_url=relay_url,
+                        relay_host_token=relay_token,
+                        daemon_role_token=self.mobile_e2ee_role_token,
+                    )
+                    self._gateway = gw
+                    self._gateway_task = asyncio.create_task(gw.run_forever())
+                    logger.info("Auto-started E2EE mobile gateway -> %s", relay_url)
+                except Exception as exc:
+                    logger.warning("Skipping E2EE mobile gateway auto-start: %s", exc)
+
             await self._shutdown_event.wait()
         finally:
             logger.info("Praxis daemon shutting down (force=%s)...", self._shutdown_force)
             self._stop_threads_event.set()
-            for bg_t in (self._scheduler_task, self._bg_pusher_task):
+            if self._gateway is not None:
+                with contextlib.suppress(Exception):
+                    self._gateway.request_stop()
+            for bg_t in (self._gateway_task, self._scheduler_task, self._bg_pusher_task):
                 if bg_t is not None and not bg_t.done():
                     bg_t.cancel()
                     with contextlib.suppress(asyncio.CancelledError):

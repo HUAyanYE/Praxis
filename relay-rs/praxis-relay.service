@@ -1,0 +1,23 @@
+[Unit]
+Description=Praxis Zero-Knowledge Stateless E2EE Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=praxis
+Group=praxis
+Environment=RELAY_BIND=127.0.0.1:8787
+Environment=RELAY_HOST_TOKEN=REPLACE_WITH_64_CHAR_RANDOM_HEX
+Environment=ALLOWED_ORIGINS=https://praxis.yourdomain.com
+ExecStart=/usr/local/bin/praxis-relay
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

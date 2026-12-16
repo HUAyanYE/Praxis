@@ -255,6 +255,17 @@ class RuntimeConfig(BaseModel):
     graceful_shutdown_sec: float = Field(default=10.0, gt=0.0, le=120.0)
 
 
+class MobileConfig(BaseModel):
+    """End-to-end encrypted mobile PWA / App gateway settings (E2 Relay)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    relay_url: str = Field(default="", max_length=500)
+    relay_host_token_env: str | None = Field(default=None, max_length=128)
+    pwa_origin: str = Field(default="", max_length=500)
+    max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=65_536, le=100 * 1024 * 1024)
+
+
 class PraxisConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -269,6 +280,7 @@ class PraxisConfig(BaseModel):
     distiller: DistillerConfig = Field(default_factory=DistillerConfig)
     workers: WorkersConfig = Field(default_factory=WorkersConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    mobile: MobileConfig = Field(default_factory=MobileConfig)
 
     def batch_max_chars(self, context_window_tokens: int | None = None) -> int:
         window = (
@@ -376,6 +388,10 @@ def env_path_for(home: Path) -> Path:
     return home / ".env"
 
 
+def dpapi_secrets_path_for(home: Path) -> Path:
+    return home / "secrets.dpapi.json"
+
+
 def runtime_descriptor_path_for(home: Path) -> Path:
     return home / "runtime.json"
 
@@ -386,6 +402,10 @@ def runtime_lock_path_for(home: Path) -> Path:
 
 def daemon_log_path_for(home: Path) -> Path:
     return home / "logs" / "daemon.log"
+
+
+def mobile_dir_for(home: Path) -> Path:
+    return home / "mobile"
 
 
 def load_config(home: Path | None = None) -> PraxisConfig:

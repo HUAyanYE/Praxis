@@ -10,7 +10,7 @@ from praxis.schemas.approval import ActionType, ApprovalStatus, ApprovalTicket
 from praxis.schemas.decision import DecisionCard
 from praxis.schemas.signal import AttachmentRef
 
-ChannelSecurityTier = Literal["local_trusted", "remote_relayed"]
+ChannelSecurityTier = Literal["local_trusted", "remote_e2ee_owned", "remote_relayed"]
 ControlActionKind = Literal[
     "status",
     "list_targets",
@@ -59,8 +59,10 @@ class ChannelMeta(BaseModel):
 
     @model_validator(mode="after")
     def _validate_security_invariants(self) -> ChannelMeta:
-        if self.security_tier == "remote_relayed" and self.supports_local_tty:
-            raise ValueError("remote_relayed channels cannot declare supports_local_tty=True.")
+        if self.security_tier != "local_trusted" and self.supports_local_tty:
+            raise ValueError(
+                f"{self.security_tier} channels cannot declare supports_local_tty=True."
+            )
         return self
 
 

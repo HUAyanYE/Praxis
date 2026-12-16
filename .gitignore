@@ -24,3 +24,6 @@ __pycache__/
 .ruff_cache/
 node_modules/
 dist/
+
+# Rust Relay 构建产物
+relay-rs/target/

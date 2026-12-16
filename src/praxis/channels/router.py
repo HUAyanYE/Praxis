@@ -1042,7 +1042,7 @@ class ChannelRouter:
             raw_events = self._handle_unverified(meta, ev, now=now)
             return [self.sanitize_outbound(item, meta) for item in raw_events]
 
-        effective_jit = None if meta.security_tier == "remote_relayed" else on_jit_escalate
+        effective_jit = None if meta.security_tier != "local_trusted" else on_jit_escalate
 
         if isinstance(ev, ControlActionEvent):
             raw_events = await self._handle_control_action(
@@ -1153,8 +1153,8 @@ class ChannelRouter:
                         items=["WorkerRunner or DispatchPlan is missing."],
                     )
                 ]
-            # H1: Remote safety gate for elevated OR tainted worktree_native dispatches
-            if meta.security_tier == "remote_relayed" and not meta.remote_allow_host_cmd:
+            # H1/C2: Remote safety gate for elevated OR tainted worktree_native dispatches
+            if meta.security_tier != "local_trusted" and not meta.remote_allow_host_cmd:
                 if pending.plan.elevation_required_skills:
                     return [
                         DigestNoticeEvent(
@@ -1240,13 +1240,14 @@ class ChannelRouter:
                         items=["Pending merge action is missing task_id."],
                     )
                 ]
-            # H1: Remote channels strip diffs and must NEVER blindly merge into primary Git repo
-            if meta.security_tier == "remote_relayed" and not meta.remote_allow_host_cmd:
+            # H1/C2: Remote channels must NEVER blindly merge into primary Git repo without opt-in
+            if meta.security_tier != "local_trusted" and not meta.remote_allow_host_cmd:
                 return [
                     DigestNoticeEvent(
                         title="Blocked: Remote Worktree Merge Requires Local Diff Review",
                         items=[
-                            f"Worktree {pending.task_id} cannot be merged from remote_relayed.",
+                            f"Worktree {pending.task_id} cannot be merged from "
+                            f"{meta.security_tier}.",
                             "请在本地终端执行 `/diff` 核验改动后再确认合入。",
                         ],
                     )
@@ -1320,7 +1321,7 @@ class ChannelRouter:
                 )
             ]
         if (
-            meta.security_tier == "remote_relayed"
+            meta.security_tier != "local_trusted"
             and not meta.remote_allow_host_cmd
             and pending.tainted
         ):
@@ -1454,9 +1455,10 @@ class ChannelRouter:
                     DigestNoticeEvent(
                         title="Model Switch Denied",
                         items=[
-                            "Security policy blocks model/route switching from remote_relayed "
-                            "channels to prevent unauthorized cloud exfiltration or models.toml "
-                            "modification. Switch models from a local_trusted CLI session."
+                            f"Security policy blocks model/route switching from "
+                            f"{meta.security_tier} channels to prevent unauthorized cloud "
+                            "exfiltration or models.toml modification. Switch models from a "
+                            "local_trusted CLI session."
                         ],
                     )
                 ]
@@ -1849,7 +1851,7 @@ class ChannelRouter:
 
             choice_low = ev.choice.strip().lower()
             if choice_low in ("approve", "yes", "y"):
-                if meta.security_tier == "remote_relayed" and not meta.remote_allow_host_cmd:
+                if meta.security_tier != "local_trusted" and not meta.remote_allow_host_cmd:
                     if ticket.action_type == "host_cmd":
                         return [
                             DigestNoticeEvent(
@@ -2121,7 +2123,10 @@ class ChannelRouter:
                 )
 
         composed = "\n\n".join(prompt_parts)
-        use_stream = meta.supports_streaming and meta.security_tier == "local_trusted"
+        use_stream = meta.supports_streaming and meta.security_tier in (
+            "local_trusted",
+            "remote_e2ee_owned",
+        )
         self.engine.pending_dispatch_plan = None
         reply = await self.engine.send_user_message(
             composed,

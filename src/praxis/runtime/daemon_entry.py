@@ -62,6 +62,7 @@ from praxis.schemas.approval import (
 from praxis.schemas.telemetry import TelemetryStore
 from praxis.sources import SourcePipeline, SourceStateStore, load_sources_config
 from praxis.storage.blobs import BlobStore
+from praxis.storage.host_security import load_or_create_integrity_key
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore
 from praxis.storage.state_store import StateStore
@@ -100,7 +101,12 @@ def build_daemon_for_home(
         legacy_default=cfg.llm.default,
     )
 
-    lease_store = CapabilityLeaseStore(leases_path_for(resolved_home))
+    integrity_key = load_or_create_integrity_key(resolved_home)
+    lease_store = CapabilityLeaseStore(
+        leases_path_for(resolved_home),
+        approvals_path=approvals_path_for(resolved_home),
+        hmac_key=integrity_key,
+    )
     checkpoint_store = CheckpointStore(paused_tasks_path_for(resolved_home))
 
     from datetime import datetime
@@ -179,6 +185,7 @@ def build_daemon_for_home(
         default_ttl_hours=cfg.gatekeeper.default_approval_ttl_hours,
         executors=executors,
         reject_hooks=reject_hooks,
+        hmac_key=integrity_key,
     )
     host_sandbox = HostGatedSandbox(
         host_scripts_path=host_scripts_path_for(resolved_home),

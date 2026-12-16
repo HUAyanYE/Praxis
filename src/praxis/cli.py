@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
@@ -15,6 +16,7 @@ from typing import Annotated, Literal
 import typer
 from rich.console import Console
 from rich.markup import escape as escape_markup
+from rich.panel import Panel
 from rich.table import Table
 
 from praxis.channels import ChannelRouter, CliChannel, RemoteBridgeChannel
@@ -40,6 +42,7 @@ from praxis.config import (
     inbox_dir_for,
     leases_path_for,
     load_config,
+    mobile_dir_for,
     models_path_for,
     paused_tasks_path_for,
     render_default_config_toml,
@@ -78,6 +81,7 @@ from praxis.gatekeeper.wiki_patcher import apply_patch_payload
 from praxis.memory.distiller import Distiller
 from praxis.memory.projector import Projector
 from praxis.memory.skill_curator import SkillCurator
+from praxis.mobile import MobileDeviceStore, MobileE2EEGateway, b64u_encode
 from praxis.models import (
     ModelRegistryStore,
     ModelRouter,
@@ -134,6 +138,7 @@ from praxis.sources import (
 )
 from praxis.storage.atomic import atomic_write_text
 from praxis.storage.blobs import BlobStore
+from praxis.storage.host_security import load_or_create_integrity_key
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore, new_ulid
 from praxis.storage.state_store import StateStore, dump_state_yaml
@@ -171,6 +176,9 @@ source_app = typer.Typer(help="Manage pluggable input Sources and sync state.")
 boundary_app = typer.Typer(help="Inspect and tune dynamic DecisionBoundary & focus mode.")
 bridge_app = typer.Typer(help="Run JSONL RemoteBridgeChannel for heterogeneous remote relays.")
 model_app = typer.Typer(help="Manage pluggable LLM model profiles, routing, and local discovery.")
+device_app = typer.Typer(help="Manage E2EE paired mobile devices (PWA / Android App).")
+gateway_app = typer.Typer(help="Run outbound E2EE Mobile Gateway to your stateless Rust Relay.")
+secret_app = typer.Typer(help="Manage encrypted host API secrets (Windows DPAPI vault).")
 app.add_typer(index_app, name="index")
 app.add_typer(worktree_app, name="worktree")
 app.add_typer(backend_app, name="backend")
@@ -179,6 +187,9 @@ app.add_typer(source_app, name="source")
 app.add_typer(boundary_app, name="boundary")
 app.add_typer(bridge_app, name="bridge")
 app.add_typer(model_app, name="model")
+app.add_typer(device_app, name="device")
+app.add_typer(gateway_app, name="gateway")
+app.add_typer(secret_app, name="secret")
 
 console = Console()
 
@@ -228,7 +239,12 @@ def _build_approval_queue(
     index_db: IndexDB,
     state_store: StateStore,
 ) -> ApprovalQueue:
-    lease_store = CapabilityLeaseStore(leases_path_for(home))
+    integrity_key = load_or_create_integrity_key(home)
+    lease_store = CapabilityLeaseStore(
+        leases_path_for(home),
+        approvals_path=approvals_path_for(home),
+        hmac_key=integrity_key,
+    )
     checkpoint_store = CheckpointStore(paused_tasks_path_for(home))
     tz = cfg.timezone.zoneinfo()
 
@@ -314,6 +330,7 @@ def _build_approval_queue(
         default_ttl_hours=cfg.gatekeeper.default_approval_ttl_hours,
         executors=executors,
         reject_hooks=reject_hooks,
+        hmac_key=integrity_key,
     )
 
 
@@ -950,16 +967,65 @@ def revise(
         _handle_error(exc)
 
 
+def _format_approval_payload_summary(ticket: ApprovalTicket) -> str:
+    """Render exact executable payload details before approval to prevent TOCTOU blind-signing."""
+    p = ticket.action_payload
+    if isinstance(p, HostCmdActionPayload):
+        return f"script={p.script_name}\nargv={p.resolved_argv!r}\ncwd={p.cwd}"
+    if isinstance(p, WikiPatchActionPayload):
+        files = ", ".join(f"{op.op}:{op.rel_path}" for op in p.patches[:8])
+        return f"commit={p.commit_message!r}\npatches({len(p.patches)}): {files}"
+    if isinstance(p, SkillPatchActionPayload):
+        ops = ", ".join(f"{op.op}:{op.target_rel_path}" for op in p.ops[:8])
+        return f"skill={p.skill_name} scope={p.scope}\nops({len(p.ops)}): {ops}"
+    if isinstance(p, JitEscalateActionPayload):
+        skills = f" skills={p.target_skills}" if p.target_skills else ""
+        return (
+            f"task={p.task_id} capability={p.requested_capability}{skills} "
+            f"duration={p.duration_sec}s\njustification={p.justification}"
+        )
+    if isinstance(p, BudgetExtendActionPayload):
+        return (
+            f"task={p.task_id} add_soft_sec={p.add_soft_sec}s "
+            f"new_hard_ceiling_usd={p.new_hard_ceiling_usd}"
+        )
+    return json.dumps(p.model_dump(mode="json"), ensure_ascii=False)[:600]
+
+
 @app.command()
 def approve(
     approval_id: Annotated[str, typer.Argument(help="26-char ULID of pending approval ticket")],
     note: Annotated[str | None, typer.Option("--note", help="Optional decision note")] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip interactive confirmation prompt"),
+    ] = False,
 ) -> None:
-    """Verify TTL, SHA-256 payload hash, and optimistic lock, then execute approval ticket."""
+    """Verify TTL, HMAC payload integrity, and re-display payload, then execute approval ticket."""
     try:
         home, cfg, log_store, index_db, _, state_store = _build_runtime()
         now = datetime.now(cfg.timezone.zoneinfo())
         queue = _build_approval_queue(home, cfg, log_store, index_db, state_store)
+        pending = queue.get(approval_id)
+        payload_summary = _format_approval_payload_summary(pending)
+        console.print(
+            Panel.fit(
+                f"[bold]Approval ID:[/bold] {escape_markup(pending.approval_id)}\n"
+                f"[bold]Action:[/bold]      {escape_markup(pending.action_type)}"
+                f"{'  [bold red](TAINTED)[/bold red]' if pending.tainted else ''}\n"
+                f"[bold]Reason:[/bold]      {escape_markup(pending.reason)}\n"
+                f"[bold]Payload:[/bold]\n{escape_markup(payload_summary)}",
+                title="Approval Payload Verification",
+                border_style="yellow" if pending.tainted else "cyan",
+            )
+        )
+        if (
+            not yes
+            and sys.stdin.isatty()
+            and not typer.confirm("Execute this exact approval payload?", default=False)
+        ):
+            console.print("[yellow]Approval cancelled.[/yellow]")
+            return
         ticket, detail = queue.approve(approval_id, now=now, note=note)
         console.print(
             f"[green]Approved & Executed:[/green] {ticket.approval_id} "
@@ -1015,7 +1081,11 @@ def _build_worker_runner(
         else _build_approval_queue(home, cfg, log_store, index_db, state_store)
     )
     telemetry_store = TelemetryStore(telemetry_runs_path_for(home))
-    lease_store = CapabilityLeaseStore(leases_path_for(home))
+    lease_store = CapabilityLeaseStore(
+        leases_path_for(home),
+        approvals_path=approvals_path_for(home),
+        hmac_key=queue.hmac_key,
+    )
     checkpoint_store = CheckpointStore(paused_tasks_path_for(home))
     backend_registry = BackendRegistry(
         backends_dir=backends_dir_for(home),
@@ -3296,5 +3366,208 @@ def daemon_logs(
                         time.sleep(0.25)
             except KeyboardInterrupt:
                 return
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@device_app.command("list")
+def device_list() -> None:
+    """List paired E2EE mobile devices in ~/.praxis/mobile/devices.json."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        store = MobileDeviceStore(mobile_dir_for(home))
+        host = store.ensure_host_identity(now=datetime.now(cfg.timezone.zoneinfo()))
+        console.print(
+            f"[bold cyan]Host ID:[/bold cyan] {escape_markup(host.host_id)}  |  "
+            f"[dim]PubKey: {escape_markup(host.public_key_raw_b64[:24])}...[/dim]"
+        )
+        devices = store.list_devices()
+        if not devices:
+            console.print(
+                "[dim]No paired mobile devices yet. Run `praxis device pair --relay wss://...`[/dim]"
+            )
+            return
+        table = Table(title="Paired E2EE Mobile Devices")
+        table.add_column("Device ID", style="cyan", no_wrap=True)
+        table.add_column("Name", style="bold")
+        table.add_column("Channel ID", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Last Seen")
+        for d in devices:
+            st = "[red]REVOKED[/red]" if d.revoked else "[green]active[/green]"
+            seen = d.last_seen_at.isoformat(timespec="seconds") if d.last_seen_at else "-"
+            table.add_row(
+                escape_markup(d.device_id),
+                escape_markup(d.name),
+                escape_markup(d.channel_id),
+                st,
+                seen,
+            )
+        console.print(table)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@device_app.command("pair")
+def device_pair(
+    relay: Annotated[
+        str | None,
+        typer.Option("--relay", help="WSS relay URL (defaults to [mobile].relay_url)"),
+    ] = None,
+    pwa_origin: Annotated[
+        str | None,
+        typer.Option("--pwa-origin", help="HTTPS origin of your hosted PWA (e.g. https://praxis.example.com)"),
+    ] = None,
+    name: Annotated[str, typer.Option("--name", help="Friendly device name hint")] = "android",
+    ttl: Annotated[int, typer.Option("--ttl", min=30, max=1800, help="Offer TTL in seconds")] = 300,
+) -> None:
+    """Create a one-time E2EE pairing code & link for your Android PWA / mobile client."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        relay_url = (relay or cfg.mobile.relay_url).strip()
+        if not relay_url:
+            raise ConfigError(
+                "Provide `--relay wss://<your-domain>/ws` or set `[mobile] relay_url` "
+                "in config.toml."
+            )
+        now = datetime.now(cfg.timezone.zoneinfo())
+        store = MobileDeviceStore(mobile_dir_for(home))
+        offer = store.create_pairing_offer(
+            relay_url=relay_url,
+            now=now,
+            device_name_hint=name,
+            ttl_sec=ttl,
+        )
+        offer_b64 = b64u_encode(offer.model_dump_json().encode("utf-8"))
+        origin = (pwa_origin or cfg.mobile.pwa_origin).strip().rstrip("/")
+        if not origin:
+            if relay_url.startswith("wss://"):
+                origin = "https://" + relay_url[6:].split("/", 1)[0]
+            elif relay_url.startswith("ws://"):
+                origin = "http://" + relay_url[5:].split("/", 1)[0]
+        # Put pairing payload in URL fragment (#pair=...) so it is NEVER sent to server access logs!
+        pair_url = f"{origin}/#pair={offer_b64}" if origin else f"#pair={offer_b64}"
+        console.print(
+            f"[bold green]One-Time E2EE Pairing Offer Created[/bold green] "
+            f"(expires {offer.expires_at.isoformat(timespec='seconds')})\n"
+            f"[bold]Host ID:[/bold] {escape_markup(offer.host_id)}\n"
+            f"[bold]Relay:[/bold]   {escape_markup(offer.relay_url)}\n\n"
+            f"[bold cyan]Pairing URL (fragment stays client-side, never hits server logs):"
+            f"[/bold cyan]\n"
+            f"{escape_markup(pair_url)}\n\n"
+            f"[bold]Raw Pairing Code (paste into PWA setup screen):[/bold]\n"
+            f"{escape_markup(offer_b64)}"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@device_app.command("revoke")
+def device_revoke(
+    device_id: Annotated[str, typer.Argument(help="Device ID, prefix, or channel_id to revoke")],
+) -> None:
+    """Immediately revoke a paired mobile device (kills its E2EE session & blocks reconnect)."""
+    try:
+        home = resolve_praxis_home()
+        store = MobileDeviceStore(mobile_dir_for(home))
+        revoked = store.revoke_device(device_id)
+        console.print(
+            f"[yellow]Revoked mobile device:[/yellow] {escape_markup(revoked.device_id)} "
+            f"({escape_markup(revoked.name)} / {escape_markup(revoked.channel_id)})"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@gateway_app.command("run")
+def gateway_run(
+    relay: Annotated[
+        str | None,
+        typer.Option("--relay", help="WSS relay URL (defaults to [mobile].relay_url)"),
+    ] = None,
+    host_token_env: Annotated[
+        str | None,
+        typer.Option("--host-token-env", help="Env var holding RELAY_HOST_TOKEN"),
+    ] = None,
+) -> None:
+    """Run the outbound E2EE Mobile Gateway in the foreground (connects Relay <-> PraxisDaemon)."""
+    try:
+        home, cfg, _, _, _, _ = _build_runtime()
+        relay_url = (relay or cfg.mobile.relay_url).strip()
+        if not relay_url:
+            raise ConfigError(
+                "Provide `--relay wss://<your-domain>/ws` or set `[mobile] relay_url` "
+                "in config.toml."
+            )
+        token_env = host_token_env or cfg.mobile.relay_host_token_env
+        relay_token = SecretResolver(env_path_for(home)).get_optional(token_env)
+        gw = MobileE2EEGateway(
+            home=home,
+            config=cfg,
+            relay_url=relay_url,
+            relay_host_token=relay_token,
+        )
+        console.print(
+            f"[green]Running E2EE Mobile Gateway[/green] "
+            f"host={escape_markup(gw.host_identity.host_id)} "
+            f"-> {escape_markup(relay_url)}. Press Ctrl+C to stop."
+        )
+        try:
+            asyncio.run(gw.run_forever())
+        except KeyboardInterrupt:
+            console.print("\n[yellow]E2EE Mobile Gateway stopped.[/yellow]")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@secret_app.command("set")
+def secret_set(
+    name: Annotated[str, typer.Argument(help="Secret env var name (e.g. OPENAI_API_KEY)")],
+    value: Annotated[
+        str | None,
+        typer.Option("--value", help="Secret value (omit to prompt securely without echo)"),
+    ] = None,
+) -> None:
+    """Encrypt and store an API secret in Windows DPAPI vault (~/.praxis/secrets.dpapi.json)."""
+    try:
+        home = resolve_praxis_home()
+        raw_val = value if value is not None else typer.prompt(f"Value for {name}", hide_input=True)
+        resolver = SecretResolver(env_path_for(home))
+        resolver.set_dpapi_secret(name, raw_val)
+        console.print(
+            f"[green]Stored encrypted secret[/green] {escape_markup(name.strip())} "
+            f"in {escape_markup(str(resolver.dpapi_file))}"
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@secret_app.command("list")
+def secret_list() -> None:
+    """List secret names stored in the encrypted DPAPI vault (values are never printed)."""
+    try:
+        home = resolve_praxis_home()
+        names = SecretResolver(env_path_for(home)).list_dpapi_secret_names()
+        if not names:
+            console.print("[dim]No secrets stored in DPAPI vault.[/dim]")
+            return
+        for item in names:
+            console.print(f"• {escape_markup(item)}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@secret_app.command("delete")
+def secret_delete(
+    name: Annotated[str, typer.Argument(help="Secret name to remove from DPAPI vault")],
+) -> None:
+    """Delete a secret from the encrypted DPAPI vault."""
+    try:
+        home = resolve_praxis_home()
+        removed = SecretResolver(env_path_for(home)).delete_dpapi_secret(name)
+        if removed:
+            console.print(f"[yellow]Deleted secret:[/yellow] {escape_markup(name.strip())}")
+        else:
+            console.print(f"[dim]Secret not found:[/dim] {escape_markup(name.strip())}")
     except Exception as exc:
         _handle_error(exc)

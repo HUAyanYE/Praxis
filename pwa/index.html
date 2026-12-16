@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0e1116">
+  <title>Praxis Mobile — E2EE Terminal</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-title">Praxis</span>
+        <span id="status-badge" class="badge badge-offline" aria-live="polite">未配对</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-targets" type="button" class="pill-btn" hidden>焦点: main</button>
+        <button id="btn-decisions" type="button" class="icon-btn" title="待决卡片" hidden>决策</button>
+        <button id="btn-settings" type="button" class="icon-btn" title="设备与加密状态">设置</button>
+      </div>
+    </header>
+
+    <main id="pair-view" class="pair-view">
+      <section class="pair-card">
+        <h1>配对您的 Praxis 主机</h1>
+        <p class="muted">
+          所有消息与附件均在本机通过 WebCrypto (P-256 ECDH + AES-256-GCM) 端到端加密，中继服务器无法读取任何明文。
+        </p>
+        <form id="pair-form" class="pair-form">
+          <label for="pair-code-input">配对码或配对链接（由电脑端 <code>praxis device pair</code> 生成）</label>
+          <textarea id="pair-code-input" rows="4" required placeholder="粘贴配对码或 https://.../#pair=... 链接"></textarea>
+          <label for="device-name-input">设备名称</label>
+          <input id="device-name-input" type="text" maxlength="64" value="android" autocomplete="off">
+          <button id="btn-pair-submit" type="submit" class="primary-btn">建立端到端配对</button>
+          <p id="pair-error" class="error-text" hidden></p>
+        </form>
+      </section>
+    </main>
+
+    <main id="chat-view" class="chat-view" hidden>
+      <div id="timeline" class="timeline" aria-live="polite"></div>
+
+      <div id="pending-bar" class="pending-bar" hidden>
+        <span id="pending-text"></span>
+        <div class="pending-actions">
+          <button id="btn-confirm-pending" type="button" class="primary-btn small-btn">确认执行</button>
+          <button id="btn-cancel-pending" type="button" class="ghost-btn small-btn">取消</button>
+        </div>
+      </div>
+
+      <div id="attach-strip" class="attach-strip" hidden></div>
+
+      <form id="composer" class="composer">
+        <label class="icon-btn file-trigger" title="附加图片/语音/文件">
+          <span>+</span>
+          <input id="file-input" type="file" hidden accept="image/*,audio/*,.pdf,.txt,.md,.json,.log,.py,.rs,.js,.ts">
+        </label>
+        <textarea id="msg-input" rows="1" placeholder="发消息给 Praxis，或输入 /status /sync /targets ..."></textarea>
+        <button id="btn-send" type="submit" class="primary-btn">发送</button>
+        <button id="btn-stop" type="button" class="danger-btn" hidden>停止</button>
+      </form>
+    </main>
+  </div>
+
+  <dialog id="targets-dialog" aria-labelledby="targets-dialog-title">
+    <h1 id="targets-dialog-title">会话焦点与 Worker 列表</h1>
+    <div id="targets-list" class="dialog-list"></div>
+    <form method="dialog" class="dialog-footer">
+      <button type="button" id="btn-refresh-targets" class="ghost-btn">刷新</button>
+      <button value="close" class="primary-btn" autofocus>关闭</button>
+    </form>
+  </dialog>
+
+  <dialog id="settings-dialog" aria-labelledby="settings-dialog-title">
+    <h1 id="settings-dialog-title">端到端加密与设备信息</h1>
+    <div id="settings-info" class="settings-info"></div>
+    <form method="dialog" class="dialog-footer">
+      <button type="button" id="btn-unpair" class="danger-btn">解除本地配对</button>
+      <button value="close" class="primary-btn" autofocus>关闭</button>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-unpair-dialog" aria-labelledby="unpair-title">
+    <h1 id="unpair-title">确认清除本地密钥与配对？</h1>
+    <p class="muted">将删除此设备在浏览器中的 E2EE 私钥与主机绑定，之后需重新扫码配对。</p>
+    <form method="dialog" class="dialog-footer">
+      <button value="cancel" class="ghost-btn" autofocus>取消</button>
+      <button value="confirm" class="danger-btn">确认清除</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
