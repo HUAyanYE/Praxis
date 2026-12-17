@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -408,6 +409,23 @@ def mobile_dir_for(home: Path) -> Path:
     return home / "mobile"
 
 
+def _describe_toml_error(raw_bytes: bytes, exc: tomllib.TOMLDecodeError) -> str:
+    """Attach the offending line excerpt to a TOMLDecodeError message."""
+    detail = str(exc)
+    match = re.search(r"\(at line (\d+), column (\d+)\)", detail)
+    if match is None:
+        return detail
+    line_no = int(match.group(1))
+    col_no = int(match.group(2))
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    lines = text.splitlines()
+    if 1 <= line_no <= len(lines):
+        excerpt = lines[line_no - 1]
+        detail += f"\n  line {line_no}: {excerpt}"
+        detail += f"\n  {' ' * (col_no - 1)}^"
+    return detail
+
+
 def load_config(home: Path | None = None) -> PraxisConfig:
     resolved_home = resolve_praxis_home(home)
     cfg_file = config_path_for(resolved_home)
@@ -417,8 +435,14 @@ def load_config(home: Path | None = None) -> PraxisConfig:
         )
     try:
         raw_bytes = cfg_file.read_bytes()
-        data = tomllib.loads(raw_bytes.decode("utf-8"))
+        # utf-8-sig strips a BOM if present; a bare BOM otherwise reaches
+        # tomllib as U+FEFF and fails with a misleading 1:1 parse error.
+        data = tomllib.loads(raw_bytes.decode("utf-8-sig"))
         return PraxisConfig.model_validate(data)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(
+            f"Failed to load config from {cfg_file}: {_describe_toml_error(raw_bytes, exc)}"
+        ) from exc
     except Exception as exc:
         raise ConfigError(f"Failed to load config from {cfg_file}: {exc}") from exc
 
