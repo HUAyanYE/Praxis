@@ -41,6 +41,12 @@ dependencies = [
     "websockets>=14.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/HUAyanYE/Praxis"
+Repository = "https://github.com/HUAyanYE/Praxis"
+Issues = "https://github.com/HUAyanYE/Praxis/issues"
+Documentation = "https://github.com/HUAyanYE/Praxis/tree/main/docs"
+
 [project.scripts]
 praxis = "praxis.cli:app"
 

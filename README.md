@@ -6,6 +6,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
+[![CI](https://github.com/HUAyanYE/Praxis/actions/workflows/ci.yml/badge.svg)](https://github.com/HUAyanYE/Praxis/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square)](pyproject.toml)
 [![Rust 2021](https://img.shields.io/badge/rust-relay--rs-DEA584?style=flat-square)](relay-rs/Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-15803D?style=flat-square)](LICENSE)
@@ -89,7 +90,7 @@ Praxis separates a lightweight kernel from **three orthogonal peripheral interfa
 ### 1. Install
 
 ```bash
-git clone <your-repo-url> Praxis
+git clone https://github.com/HUAyanYE/Praxis.git
 cd Praxis
 
 # Recommended (with uv)
