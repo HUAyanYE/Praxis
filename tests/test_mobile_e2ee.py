@@ -253,10 +253,11 @@ async def test_mobile_e2ee_gateway_full_flow_over_live_ws_relay(tmp_path: Path) 
         projector=Projector(cfg, log_store, state_store, fake_llm),
     )
     crouter = ChannelRouter(engine=engine, blob_store=BlobStore(blobs_dir_for(home)), home=home)
+    unique = uuid.uuid4().hex[:10]
     ipc_addr = (
-        rf"\\.\pipe\praxis-m7-{uuid.uuid4().hex[:10]}"
+        rf"\\.\pipe\praxis-m7-{unique}"
         if sys.platform == "win32"
-        else str(tmp_path / "m7.sock")
+        else str(tmp_path / f"m7-{unique}.sock")
     )
     daemon = PraxisDaemon(
         home=home,
@@ -710,10 +711,11 @@ async def test_daemon_idle_auto_flush_and_history_sync_digest(tmp_path: Path) ->
         projector=Projector(cfg, log_store, state_store, llm),
     )
     crouter = ChannelRouter(engine=engine, blob_store=BlobStore(blobs_dir_for(home)), home=home)
+    unique = uuid.uuid4().hex[:10]
     ipc_addr = (
-        rf"\\.\pipe\praxis-idle-{uuid.uuid4().hex[:10]}"
+        rf"\\.\pipe\praxis-idle-{unique}"
         if sys.platform == "win32"
-        else str(tmp_path / "idle.sock")
+        else str(tmp_path / f"idle-{unique}.sock")
     )
     daemon = PraxisDaemon(
         home=home,
@@ -928,10 +930,11 @@ async def test_mobile_gateway_barge_in_steering_and_micro_batching(tmp_path: Pat
         projector=Projector(cfg, log_store, state_store, llm),
     )
     crouter = ChannelRouter(engine=engine, blob_store=BlobStore(blobs_dir_for(home)), home=home)
+    unique = uuid.uuid4().hex[:10]
     ipc_addr = (
-        rf"\\.\pipe\praxis-barge-{uuid.uuid4().hex[:10]}"
+        rf"\\.\pipe\praxis-barge-{unique}"
         if sys.platform == "win32"
-        else str(tmp_path / "barge.sock")
+        else str(tmp_path / f"barge-{unique}.sock")
     )
     daemon = PraxisDaemon(
         home=home,

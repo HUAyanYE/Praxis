@@ -339,10 +339,11 @@ async def test_c1_ipc_role_token_prevents_self_declared_escalation(tmp_path: Pat
         projector=Projector(cfg, log_store, state_store, llm),
     )
     crouter = ChannelRouter(engine=engine, blob_store=BlobStore(blobs_dir_for(home)), home=home)
+    unique = uuid.uuid4().hex[:10]
     ipc_addr = (
-        rf"\\.\pipe\praxis-c1-{uuid.uuid4().hex[:10]}"
+        rf"\\.\pipe\praxis-c1-{unique}"
         if sys.platform == "win32"
-        else str(tmp_path / "c1.sock")
+        else str(tmp_path / f"c1-{unique}.sock")
     )
     daemon = PraxisDaemon(
         home=home,
