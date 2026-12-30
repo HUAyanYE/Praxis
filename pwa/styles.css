@@ -310,6 +310,34 @@ textarea, input[type="text"] {
   margin-bottom: 6px;
 }
 
+.history-divider {
+  align-self: center;
+  width: 100%;
+  max-width: 96%;
+  margin: 4px 0 6px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.history-divider summary {
+  cursor: pointer;
+  text-align: center;
+  list-style: none;
+}
+
+.history-divider-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--fg);
+  white-space: pre-wrap;
+  line-height: 1.45;
+}
+
 .card-buttons {
   display: flex;
   flex-wrap: wrap;

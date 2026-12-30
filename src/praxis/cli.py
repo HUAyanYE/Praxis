@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import time
+import webbrowser
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,12 @@ from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
+from praxis.archmap import (
+    DEFAULT_MAP_HTML_REL,
+    detect_repo_root,
+    scan_and_validate_architecture,
+    write_architecture_html,
+)
 from praxis.channels import ChannelRouter, CliChannel, RemoteBridgeChannel
 from praxis.channels.router import resolve_unique_prefix
 from praxis.chat import (
@@ -3571,3 +3578,113 @@ def secret_delete(
             console.print(f"[dim]Secret not found:[/dim] {escape_markup(name.strip())}")
     except Exception as exc:
         _handle_error(exc)
+
+
+@app.command("map")
+def arch_map(
+    check: Annotated[
+        bool,
+        typer.Option("--check", help="Validate manifest vs source tree drift and exit non-zero."),
+    ] = False,
+    build: Annotated[
+        bool,
+        typer.Option("--build", help="Regenerate offline interactive HTML map from live scan."),
+    ] = False,
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open", help="Open the generated offline HTML map in your browser."),
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Custom output path for generated HTML map."),
+    ] = None,
+    repo: Annotated[
+        Path | None,
+        typer.Option("--repo", help="Praxis repository root (auto-detected by default)."),
+    ] = None,
+) -> None:
+    """Inspect, validate, or regenerate the C-level living architecture map."""
+    try:
+        repo_root = detect_repo_root(repo)
+        report = scan_and_validate_architecture(repo_root)
+
+        organ_names = {o.id: o.short_name for o in report.spec.organs}
+        table = Table(title="Praxis Living Architecture Map")
+        table.add_column("#", style="bold cyan", justify="right", no_wrap=True)
+        table.add_column("核心部件", style="bold")
+        table.add_column("Python", justify="right", no_wrap=True)
+        table.add_column("Rust/PWA", justify="right", no_wrap=True)
+        table.add_column("Symbols", justify="right", no_wrap=True)
+        table.add_column("LOC", justify="right", no_wrap=True)
+        table.add_column("AST 依赖")
+        for o in report.spec.organs:
+            st = report.stats_by_organ[o.id]
+            deps = (
+                ", ".join(f"{organ_names.get(k, k)}({v})" for k, v in st.depends_on.items())
+                or "-"
+            )
+            table.add_row(
+                str(o.number),
+                o.name,
+                str(st.python_files),
+                str(st.aux_files),
+                str(st.public_symbols),
+                f"{st.total_lines:,}",
+                deps,
+            )
+        console.print(table)
+
+        total_interfaces = sum(len(o.interfaces) for o in report.spec.organs)
+        total_symbols = sum(st.public_symbols for st in report.stats_by_organ.values())
+        passed_forbidden = sum(
+            1
+            for ev in report.boundary_evaluations
+            if ev.rule.status == "forbidden" and ev.eval_status == "pass"
+        )
+        if report.watch_findings:
+            console.print("[bold yellow]Architecture audit watch items:[/bold yellow]")
+            for ev in report.watch_findings:
+                src_name = organ_names.get(ev.rule.source, ev.rule.source)
+                tgt_name = organ_names.get(ev.rule.target, ev.rule.target)
+                console.print(
+                    f"  [yellow]•[/yellow] {escape_markup(f'[{ev.rule.id}]')} "
+                    f"{escape_markup(src_name)} -> {escape_markup(tgt_name)} "
+                    f"({len(ev.edges)} file edges)"
+                )
+
+        if not report.is_valid:
+            console.print("[bold red]Architecture map drift detected:[/bold red]")
+            for err in report.error_messages():
+                console.print(f"  [red]•[/red] {escape_markup(err)}")
+            if check or build or output is not None:
+                raise typer.Exit(code=1)
+        else:
+            console.print(
+                f"[green]Zero drift verified[/green] "
+                f"({len(report.spec.organs)} organs · {len(report.spec.lifelines)} lifelines · "
+                f"{total_interfaces} interfaces · {total_symbols} public symbols · "
+                f"{passed_forbidden} forbidden rules passed · "
+                f"{len(report.watch_findings)} watch · "
+                f"manifest: {escape_markup(str(report.manifest_path))})"
+            )
+
+        html_path: Path | None = None
+        if build or output is not None:
+            html_path = write_architecture_html(report, output_path=output)
+            console.print(f"[green]Built offline HTML map:[/green] {escape_markup(str(html_path))}")
+        elif open_browser:
+            default_html = repo_root / DEFAULT_MAP_HTML_REL
+            html_path = (
+                default_html
+                if default_html.is_file()
+                else write_architecture_html(report, output_path=default_html)
+            )
+
+        if open_browser and html_path is not None:
+            webbrowser.open(html_path.resolve().as_uri())
+            console.print(f"[cyan]Opened in browser:[/cyan] {escape_markup(str(html_path))}")
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _handle_error(exc)
+

@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -45,8 +45,10 @@ from praxis.schemas.channel import (
 )
 from praxis.schemas.log import LogEvent, SystemAuditPayload
 from praxis.schemas.runtime import (
+    ChatHistoryItem,
     ClientStateSnapshot,
     DaemonStatusSnapshot,
+    HistoryDigestBanner,
     IpcFamily,
     IpcFrame,
     IpcRequest,
@@ -493,8 +495,54 @@ class PraxisDaemon:
                 break
             await self.run_scheduled_tick()
 
+    async def maybe_auto_flush_idle(self) -> bool:
+        """Silently settle an active Epoch after idle timeout or across a local calendar day."""
+        engine = self.router.engine
+        if engine.user_turns_in_epoch <= 0 or engine.last_turn_at is None:
+            return False
+        tz = self.config.timezone.zoneinfo()
+        now = self._now()
+        idle_min = self.config.runtime.idle_flush_minutes
+        is_idle = idle_min > 0 and (now - engine.last_turn_at) >= timedelta(minutes=idle_min)
+        is_cross_day = engine.last_turn_at.astimezone(tz).date() < now.astimezone(tz).date()
+        if not (is_idle or is_cross_day):
+            return False
+
+        reason = "cross_day" if is_cross_day else f"idle>={idle_min}m"
+        async with self._envelope_lock:
+            # Re-check under lock in case a new message or manual flush arrived concurrently
+            locked_turn: datetime | None = getattr(engine, "last_turn_at", None)
+            if engine.user_turns_in_epoch <= 0 or locked_turn is None:
+                return False
+            now_locked = self._now()
+            still_idle = idle_min > 0 and (now_locked - locked_turn) >= timedelta(
+                minutes=idle_min
+            )
+            still_cross_day = (
+                locked_turn.astimezone(tz).date() < now_locked.astimezone(tz).date()
+            )
+            if not (still_idle or still_cross_day):
+                return False
+            self._refresh_model_router()
+            try:
+                res = await engine.flush_epoch(rotate=True)
+                if res.settled:
+                    logger.info(
+                        "Auto-flushed active epoch (%s): digest=%s projected=%d",
+                        reason,
+                        res.digest_event_id,
+                        res.projected_events,
+                    )
+                return res.settled
+            except Exception as exc:
+                self.last_error = f"auto_flush: {exc}"[:240]
+                logger.warning("Daemon idle auto-flush error (%s): %s", reason, exc)
+                return False
+
     async def run_scheduled_tick(self) -> list[ChannelOutboundEvent]:
-        """Run one safe background sync + proactive recommendation tick under `_envelope_lock`."""
+        """Run idle auto-flush + background Source sync + proactive DecisionRecommender tick."""
+        await self.maybe_auto_flush_idle()
+
         engine = self.router.engine
         if engine.source_pipeline is None and engine.decision_recommender is None:
             return []
@@ -613,6 +661,46 @@ class PraxisDaemon:
                     queued = self.router.drain_background_events(enforced.channel_id)
                     if queued:
                         await self.broadcast_events(queued, target_channel_id=enforced.channel_id)
+                    continue
+
+                if req.kind == "history":
+                    # Only owner-verified or local_trusted sessions may read owner chat history
+                    is_owner = (
+                        client.bound_tier == "local_trusted"
+                        or (
+                            client.bound_tier is None
+                            and client.max_allowed_tier == "local_trusted"
+                        )
+                        or client.bound_owner_verified is True
+                    )
+                    items_out: list[ChatHistoryItem] = []
+                    digest_out: HistoryDigestBanner | None = None
+                    if is_owner:
+                        raw_items, raw_digest = self.router.engine.recent_history_snapshot(
+                            max_messages=req.max_messages
+                        )
+                        items_out = [
+                            ChatHistoryItem(role=r, content=c) for r, c in raw_items
+                        ]
+                        if raw_digest is not None:
+                            d_id, d_ts, d_sum, d_dec = raw_digest
+                            digest_out = HistoryDigestBanner(
+                                digest_id=d_id,
+                                ts=d_ts,
+                                summary=d_sum,
+                                decisions=d_dec,
+                            )
+                    if not await self._safe_send(
+                        conn,
+                        IpcFrame(
+                            req_id=req.req_id,
+                            kind="history_sync",
+                            history_items=items_out,
+                            latest_digest=digest_out,
+                            client_state=self.client_state_snapshot(client.channel_id),
+                        ),
+                    ):
+                        break
                     continue
 
                 if req.kind == "get_state":

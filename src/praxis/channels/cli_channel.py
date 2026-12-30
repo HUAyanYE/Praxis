@@ -14,6 +14,7 @@ from rich.status import Status
 
 from praxis.channels.router import ChannelRouter, PendingAction
 from praxis.chat import (
+    ChatEngine,
     handle_chat_distill_command,
     handle_chat_worker_command,
     handle_unknown_slash_command,
@@ -994,3 +995,10 @@ class CliChannel:
                         f"[red]退出结算失败（原始对话未覆盖旧 L1）: "
                         f"{escape_markup(str(exc))}[/red]"
                     )
+
+
+async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
+    """Convenience entrypoint delegating to CliChannel -> ChannelRouter."""
+    router = ChannelRouter(engine=engine)
+    cli = CliChannel(router=router, console=console)
+    await cli.run_repl()

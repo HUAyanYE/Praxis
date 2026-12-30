@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
@@ -332,6 +334,7 @@ class ChatEngine:
         self.messages: list[dict[str, Any]] = []
         self._epoch_new_turn_start_idx: int = 1
         self.user_turns_in_epoch: int = 0
+        self.last_turn_at: datetime | None = None
         self.tool_calls_executed: list[str] = []
         self.taint = TaintContext()
         self._active_draft_path: Path | None = None
@@ -777,47 +780,82 @@ class ChatEngine:
         on_reasoning_delta: Callable[[str], None] | None = None,
         on_tool_call: Callable[[str, str], None] | None = None,
     ) -> str:
-        """Process one user turn with optional streaming and read-only / worker delegation tools."""
+        """Process one user turn with streaming, parallel tools, and barge-in state preservation."""
         self.messages.append({"role": "user", "content": text})
         self.user_turns_in_epoch += 1
+        self.last_turn_at = self.now()
+        partial_chunks: list[str] = []
 
-        for _ in range(MAX_TOOL_ROUNDS_PER_TURN):
-            turn = await self.llm_client.chat_turn(
-                messages=self.messages,
-                tools=self.active_tools(),
-                temperature=0.3,
-                on_text_delta=on_text_delta,
-                on_reasoning_delta=on_reasoning_delta,
-            )
-            if not turn.tool_calls:
-                self.messages.append({"role": "assistant", "content": turn.content})
-                self._append_draft_turn(text, turn.content)
-                return turn.content
+        def _capture_text(delta: str) -> None:
+            if delta:
+                partial_chunks.append(delta)
+            if on_text_delta is not None:
+                on_text_delta(delta)
 
-            assistant_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": turn.content,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.arguments_json},
-                    }
-                    for tc in turn.tool_calls
-                ],
-            }
-            self.messages.append(assistant_msg)
-            for tc in turn.tool_calls:
-                if on_tool_call:
-                    on_tool_call(tc.name, tc.arguments_json)
-                result_text = await self._execute_tool(tc.name, tc.arguments_json)
-                self.messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": result_text,
-                    }
+        try:
+            for _ in range(MAX_TOOL_ROUNDS_PER_TURN):
+                partial_chunks.clear()
+                turn = await self.llm_client.chat_turn(
+                    messages=self.messages,
+                    tools=self.active_tools(),
+                    temperature=0.3,
+                    on_text_delta=_capture_text if on_text_delta is not None else None,
+                    on_reasoning_delta=on_reasoning_delta,
                 )
+                if not turn.tool_calls:
+                    self.messages.append({"role": "assistant", "content": turn.content})
+                    self._append_draft_turn(text, turn.content)
+                    return turn.content
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": turn.content,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": tc.arguments_json},
+                        }
+                        for tc in turn.tool_calls
+                    ],
+                }
+                self.messages.append(assistant_msg)
+                for tc in turn.tool_calls:
+                    if on_tool_call:
+                        on_tool_call(tc.name, tc.arguments_json)
+
+                if len(turn.tool_calls) > 1:
+                    results = await asyncio.gather(
+                        *[self._execute_tool(tc.name, tc.arguments_json) for tc in turn.tool_calls]
+                    )
+                else:
+                    results = [
+                        await self._execute_tool(
+                            turn.tool_calls[0].name, turn.tool_calls[0].arguments_json
+                        )
+                    ]
+
+                for tc, result_text in zip(turn.tool_calls, results, strict=True):
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": result_text,
+                        }
+                    )
+        except asyncio.CancelledError:
+            # Barge-in preservation: keep valid user/assistant alternation + partial streamed reply
+            partial_text = "".join(partial_chunks).strip()
+            interrupted_body = (
+                f"{partial_text}\n\n[已由用户打断]" if partial_text else "[已由用户打断]"
+            )
+            # Strip any trailing assistant tool_calls frame that never got tool responses
+            if self.messages and self.messages[-1].get("tool_calls"):
+                self.messages.pop()
+            self.messages.append({"role": "assistant", "content": interrupted_body})
+            with contextlib.suppress(Exception):
+                self._append_draft_turn(text, interrupted_body)
+            raise
 
         fallback = "[Praxis] 工具调用达到单轮上限，已停止继续展开。请补充指令。"
         self.messages.append({"role": "assistant", "content": fallback})
@@ -851,6 +889,72 @@ class ChatEngine:
             and not m.get("tool_calls")
         ]
         return clean_turns[-(OVERLAP_TAIL_TURNS * 2) :]
+
+    def recent_history_snapshot(
+        self,
+        *,
+        max_messages: int = 40,
+    ) -> tuple[
+        list[tuple[Literal["user", "assistant"], str]],
+        tuple[str, datetime, str, list[str]] | None,
+    ]:
+        """Return recent clean user/assistant turns plus latest archived epoch_digest summary."""
+        items: list[tuple[Literal["user", "assistant"], str]] = []
+        for m in self.messages[1:]:
+            role = m.get("role")
+            content = m.get("content")
+            if (
+                role in ("user", "assistant")
+                and isinstance(content, str)
+                and content.strip()
+                and not m.get("tool_calls")
+            ):
+                typed_role: Literal["user", "assistant"] = (
+                    "user" if role == "user" else "assistant"
+                )
+                items.append((typed_role, content[:16_000]))
+        if max_messages > 0 and len(items) > max_messages:
+            items = items[-max_messages:]
+
+        latest_digest: tuple[str, datetime, str, list[str]] | None = None
+        try:
+            events_dir = self.log_store.events_dir
+            if events_dir.exists():
+                shards = sorted(
+                    (
+                        p
+                        for p in events_dir.iterdir()
+                        if p.is_file() and p.suffix == ".jsonl" and len(p.stem) == 7
+                    ),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )[:2]
+                for shard in shards:
+                    lines = shard.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                    for raw_line in reversed(lines):
+                        stripped = raw_line.strip()
+                        if '"epoch_digest"' not in stripped:
+                            continue
+                        try:
+                            ev = LogEvent.model_validate_json(stripped)
+                        except Exception:
+                            continue
+                        if ev.kind == "epoch_digest" and isinstance(
+                            ev.payload, EpochDigestPayload
+                        ):
+                            latest_digest = (
+                                ev.id,
+                                ev.ts,
+                                ev.payload.summary,
+                                list(ev.payload.decisions),
+                            )
+                            break
+                    if latest_digest is not None:
+                        break
+        except Exception:
+            latest_digest = None
+
+        return items, latest_digest
 
     async def flush_epoch(self, *, rotate: bool) -> FlushResult:
         """Settle current Epoch safely: digest -> transcript+WAL -> cleanup draft -> project L1."""
@@ -895,6 +999,7 @@ class ChatEngine:
             self._active_draft_path = None
         overlap = [] if (not rotate or was_tainted) else self._extract_overlap_tail()
         self.user_turns_in_epoch = 0
+        self.last_turn_at = None
         self._epoch_new_turn_start_idx = len(self.messages)
 
         # 4. Run incremental projection (idempotent if retried later)
@@ -2353,12 +2458,3 @@ async def confirm_and_execute_dispatch_plan(
             f"[bold]Active:[/bold] {ret.active_sec:.1f}s\n{escape_markup(ret.summary)}"
         )
     return True
-
-
-async def run_interactive_chat(engine: ChatEngine, console: Console) -> None:
-    """Backward-compatible wrapper delegating to CliChannel -> ChannelRouter."""
-    from praxis.channels import ChannelRouter, CliChannel
-
-    router = ChannelRouter(engine=engine)
-    cli = CliChannel(router=router, console=console)
-    await cli.run_repl()

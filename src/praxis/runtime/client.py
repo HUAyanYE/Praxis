@@ -32,8 +32,10 @@ from praxis.schemas.channel import (
     ChannelOutboundEvent,
 )
 from praxis.schemas.runtime import (
+    ChatHistoryItem,
     ClientStateSnapshot,
     DaemonStatusSnapshot,
+    HistoryDigestBanner,
     IpcFrame,
     IpcRequest,
     RuntimeDescriptor,
@@ -277,6 +279,22 @@ class DaemonClient:
         state = frame.client_state or ClientStateSnapshot()
         self.last_client_state = state
         return state
+
+    async def get_history(
+        self,
+        *,
+        max_messages: int = 40,
+    ) -> tuple[list[ChatHistoryItem], HistoryDigestBanner | None]:
+        frame = await self._rpc(
+            IpcRequest(
+                req_id=uuid.uuid4().hex[:12],
+                kind="history",
+                max_messages=max_messages,
+                role_token=self._role_token,
+            ),
+            timeout_sec=5.0,
+        )
+        return list(frame.history_items), frame.latest_digest
 
     async def startup_refresh(self, meta: ChannelMeta) -> list[ChannelOutboundEvent]:
         frame = await self._rpc(

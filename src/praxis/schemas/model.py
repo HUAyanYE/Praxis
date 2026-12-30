@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -53,6 +53,17 @@ _RESERVED_EXTRA_HEADERS = frozenset(
         "transfer-encoding",
         "proxy-authorization",
         "cookie",
+    }
+)
+_RESERVED_EXTRA_BODY = frozenset(
+    {
+        "model",
+        "messages",
+        "stream",
+        "stream_options",
+        "tools",
+        "tool_choice",
+        "response_format",
     }
 )
 
@@ -137,6 +148,7 @@ class ModelProfile(BaseModel):
     timeout_sec: float = Field(default=90.0, gt=0)
     max_retries: int = Field(default=2, ge=0, le=5)
     extra_headers: dict[str, str] = Field(default_factory=dict[str, str])
+    extra_body: dict[str, Any] = Field(default_factory=dict)
     input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
     output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
 
@@ -168,6 +180,21 @@ class ModelProfile(BaseModel):
                 raise ValueError(
                     f"Header {key!r} is reserved and cannot be set in extra_headers "
                     "(use api_key_env for authentication)."
+                )
+            cleaned[key] = v
+        return cleaned
+
+    @field_validator("extra_body")
+    @classmethod
+    def _val_extra_body(cls, value: dict[str, Any]) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key = k.strip()
+            if not key:
+                raise ValueError("extra_body keys must not be empty.")
+            if key in _RESERVED_EXTRA_BODY:
+                raise ValueError(
+                    f"Key {key!r} is reserved and cannot be overridden via extra_body."
                 )
             cleaned[key] = v
         return cleaned

@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 import uuid
+import weakref
 from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, cast
 
@@ -69,6 +70,11 @@ def _scrub_secret(text: str, api_key: str | None) -> str:
     return text
 
 
+_POOLED_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[bool, float, int], httpx.AsyncClient]
+] = weakref.WeakKeyDictionary()
+
+
 def _build_httpx_client(profile: ModelProfile) -> httpx.AsyncClient:
     """Create a hardened httpx.AsyncClient respecting local privacy and redirect boundaries."""
     timeout = httpx.Timeout(
@@ -77,12 +83,45 @@ def _build_httpx_client(profile: ModelProfile) -> httpx.AsyncClient:
         write=min(30.0, profile.timeout_sec),
         pool=10.0,
     )
+    limits = httpx.Limits(
+        max_connections=20,
+        max_keepalive_connections=10,
+        keepalive_expiry=60.0,
+    )
     # Local endpoints MUST NEVER route through system HTTP(S)_PROXY or ~/.netrc
     return httpx.AsyncClient(
         timeout=timeout,
+        limits=limits,
         trust_env=not profile.is_local(),
         follow_redirects=False,
     )
+
+
+def _get_pooled_httpx_client(profile: ModelProfile) -> httpx.AsyncClient:
+    """Reuse loop-scoped Keep-Alive httpx.AsyncClient to eliminate per-turn DNS/TCP/TLS latency."""
+    loop = asyncio.get_running_loop()
+    bucket = _POOLED_CLIENTS.get(loop)
+    if bucket is None:
+        bucket = {}
+        _POOLED_CLIENTS[loop] = bucket
+    key = (not profile.is_local(), float(profile.timeout_sec), id(httpx.AsyncClient))
+    existing = bucket.get(key)
+    if existing is not None and not existing.is_closed:
+        return existing
+    client = _build_httpx_client(profile)
+    bucket[key] = client
+    return client
+
+
+def _merge_extra_body(body: dict[str, Any], profile: ModelProfile) -> dict[str, Any]:
+    """Merge non-reserved ModelProfile.extra_body fields (e.g. MiMo thinking disabled)."""
+    if not profile.extra_body:
+        return body
+    merged = dict(body)
+    for k, v in profile.extra_body.items():
+        if k not in merged:
+            merged[k] = v
+    return merged
 
 
 async def _read_bounded_bytes(resp: httpx.Response, *, max_bytes: int) -> bytes:
@@ -122,10 +161,8 @@ async def _post_json_with_retry(
     attempts = profile.max_retries + 1
     for attempt in range(attempts):
         try:
-            async with (
-                _build_httpx_client(profile) as client,
-                client.stream("POST", url, headers=headers, json=body) as resp,
-            ):
+            client = _get_pooled_httpx_client(profile)
+            async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code >= 400:
                     detail = await _read_error_excerpt(resp, api_key)
                     last_err = LLMProjectionError(
@@ -271,6 +308,7 @@ class OpenAICompatAdapter:
                 }
             elif profile.json_mode == "json_object":
                 body["response_format"] = {"type": "json_object"}
+            body = _merge_extra_body(body, profile)
             payload, latency_ms = await _post_json_with_retry(
                 profile=profile,
                 api_key=api_key,
@@ -319,6 +357,7 @@ class OpenAICompatAdapter:
         if tools and profile.supports_tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
+        body = _merge_extra_body(body, profile)
 
         if not use_stream:
             payload, latency_ms = await _post_json_with_retry(
@@ -378,15 +417,13 @@ class OpenAICompatAdapter:
             saw_done = False
             saw_finish_reason = False
             try:
-                async with (
-                    _build_httpx_client(profile) as client,
-                    client.stream(
-                        "POST",
-                        self._endpoint(profile),
-                        headers=self._headers(profile, api_key),
-                        json=stream_body,
-                    ) as resp,
-                ):
+                client = _get_pooled_httpx_client(profile)
+                async with client.stream(
+                    "POST",
+                    self._endpoint(profile),
+                    headers=self._headers(profile, api_key),
+                    json=stream_body,
+                ) as resp:
                     if resp.status_code >= 400:
                         err_text = await _read_error_excerpt(resp, api_key)
                         # Some OpenAI-compat servers reject `stream_options` with 400/422

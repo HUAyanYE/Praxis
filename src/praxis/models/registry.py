@@ -29,6 +29,24 @@ def _toml_str(val: str) -> str:
     return json.dumps(val, ensure_ascii=False)
 
 
+def _toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return _toml_str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(x) for x in cast(list[Any], val)) + "]"
+    if isinstance(val, dict):
+        pairs = ", ".join(
+            f"{_toml_str(str(k))} = {_toml_value(v)}"
+            for k, v in sorted(cast(dict[str, Any], val).items())
+        )
+        return f"{{ {pairs} }}"
+    return _toml_str(str(val))
+
+
 def dump_models_toml(registry: ModelsRegistryConfig) -> str:
     """Serialize ModelsRegistryConfig deterministically as clean readable TOML."""
     lines: list[str] = [
@@ -73,6 +91,8 @@ def dump_models_toml(registry: ModelsRegistryConfig) -> str:
                 f"{_toml_str(k)} = {_toml_str(v)}" for k, v in sorted(prof.extra_headers.items())
             )
             lines.append(f"extra_headers = {{ {hdr_pairs} }}")
+        if prof.extra_body:
+            lines.append(f"extra_body = {_toml_value(prof.extra_body)}")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -164,6 +184,7 @@ def profile_from_legacy_llm_config(legacy: LLMProviderConfig) -> ModelProfile:
         json_mode="json_schema" if legacy.supports_json_schema else "json_object",
         timeout_sec=legacy.timeout_sec,
         max_retries=legacy.max_retries,
+        extra_body=dict(legacy.extra_body),
         input_cost_per_1m_usd=legacy.input_cost_per_1m_usd,
         output_cost_per_1m_usd=legacy.output_cost_per_1m_usd,
     )

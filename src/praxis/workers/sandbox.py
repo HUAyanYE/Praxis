@@ -30,7 +30,7 @@ from praxis.errors import (
 from praxis.gatekeeper.approvals import ApprovalQueue
 from praxis.gatekeeper.policy import TaintContext, evaluate_policy
 from praxis.schemas.approval import ApprovalTicket, HostCmdActionPayload
-from praxis.storage.atomic import atomic_write_text, file_lock
+from praxis.storage.atomic import atomic_write_text, ensure_info_exclude
 from praxis.storage.index_db import IndexDB
 from praxis.storage.log_store import LogStore
 from praxis.storage.path_guard import DEFAULT_BLOCKED_SEGMENTS, safe_resolve_under
@@ -293,26 +293,6 @@ def _git_run(repo_dir: Path, args: Sequence[str]) -> subprocess.CompletedProcess
         encoding="utf-8",
         errors="replace",
     )
-
-
-def ensure_info_exclude(repo_dir: Path, pattern: str) -> None:
-    res = _git_run(repo_dir, ["rev-parse", "--git-common-dir"])
-    if res.returncode != 0:
-        raise SandboxError(f"Failed to resolve git common dir: {res.stderr.strip()}")
-    common_raw = Path(res.stdout.strip())
-    common_dir = common_raw if common_raw.is_absolute() else (repo_dir / common_raw).resolve()
-    exclude_file = common_dir / "info" / "exclude"
-    exclude_file.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(exclude_file):
-        existing = (
-            exclude_file.read_text(encoding="utf-8", errors="replace")
-            if exclude_file.exists()
-            else ""
-        )
-        existing_lines = {ln.strip() for ln in existing.splitlines()}
-        if pattern not in existing_lines:
-            prefix = existing if (not existing or existing.endswith("\n")) else existing + "\n"
-            atomic_write_text(exclude_file, f"{prefix}{pattern}\n")
 
 
 def prepare_worktree_native(

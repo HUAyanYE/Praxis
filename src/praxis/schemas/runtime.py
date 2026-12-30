@@ -25,6 +25,7 @@ IpcRequestKind = Literal[
     "submit_bg_relay",
     "drain_bg",
     "get_state",
+    "history",
     "jit_response",
     "cancel_req",
     "shutdown",
@@ -38,10 +39,31 @@ IpcFrameKind = Literal[
     "tool_call",
     "outbound_events",
     "push_events",
+    "history_sync",
     "jit_request",
     "status",
     "client_state",
 ]
+
+
+class ChatHistoryItem(BaseModel):
+    """Single clean conversation message synced to attached clients."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=16_000)
+
+
+class HistoryDigestBanner(BaseModel):
+    """Lightweight archived epoch summary banner rendered at top of restored timelines."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    digest_id: str = Field(min_length=1, max_length=64)
+    ts: datetime
+    summary: str = Field(min_length=1, max_length=2_000)
+    decisions: list[str] = Field(default_factory=list[str])
 
 
 class RuntimeDescriptor(BaseModel):
@@ -124,6 +146,7 @@ class IpcRequest(BaseModel):
     jit_approved: bool | None = None
     target_req_id: str | None = None
     role_token: str | None = Field(default=None, max_length=128)
+    max_messages: int = Field(default=40, ge=1, le=200)
     force: bool = False
 
 
@@ -138,6 +161,8 @@ class IpcFrame(BaseModel):
     tool_name: str = ""
     tool_args_json: str = ""
     events: list[ChannelOutboundEvent] = Field(default_factory=list[ChannelOutboundEvent])
+    history_items: list[ChatHistoryItem] = Field(default_factory=list[ChatHistoryItem])
+    latest_digest: HistoryDigestBanner | None = None
     status: DaemonStatusSnapshot | None = None
     client_state: ClientStateSnapshot | None = None
     jit_ticket: ApprovalTicket | None = None

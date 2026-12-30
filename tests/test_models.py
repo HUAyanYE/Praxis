@@ -1139,3 +1139,71 @@ async def test_h1_remote_relayed_switch_model_blocked(tmp_path: Path) -> None:
     assert mrouter.registry.active == "local"
     assert store.load().active == "local"
 
+
+@pytest.mark.asyncio
+async def test_extra_body_validation_toml_roundtrip_and_keepalive_pool(tmp_path: Path) -> None:
+    """extra_body blocks reserved keys, round-trips via models.toml, and reuses pooled client."""
+    with pytest.raises(ValueError, match="is reserved and cannot be overridden"):
+        ModelProfile(
+            provider="openai_compat",
+            model="mimo-v2.6-flash",
+            base_url="https://api.example.com/v1",
+            extra_body={"messages": []},
+        )
+
+    prof = ModelProfile(
+        provider="openai_compat",
+        model="mimo-v2.6-flash",
+        base_url="https://api.example.com/v1",
+        api_key_env="MIMO_API_KEY",
+        extra_body={"thinking": {"type": "disabled"}},
+    )
+    store = ModelRegistryStore(tmp_path / "models.toml")
+    reg = ModelsRegistryConfig(active="fast", profiles={"fast": prof})
+    store.save(reg)
+    reloaded = store.load()
+    assert reloaded.profiles["fast"].extra_body == {"thinking": {"type": "disabled"}}
+
+    seen_bodies: list[dict[str, Any]] = []
+    created_clients = 0
+    real_async_client = httpx.AsyncClient
+    sse = (
+        'data: {"choices":[{"delta":{"content":"fast"}}]}\n\n'
+        'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(_handler)
+
+    def _counting_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        nonlocal created_clients
+        created_clients += 1
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    adapter = OpenAICompatAdapter()
+    with patch("httpx.AsyncClient", side_effect=_counting_factory):
+        r1 = await adapter.chat_turn(
+            prof,
+            "sk-test-key",
+            messages=[{"role": "user", "content": "turn 1"}],
+            on_text_delta=lambda _d: None,
+        )
+        r2 = await adapter.chat_turn(
+            prof,
+            "sk-test-key",
+            messages=[{"role": "user", "content": "turn 2"}],
+            on_text_delta=lambda _d: None,
+        )
+
+    assert r1.content == "fast"
+    assert r2.content == "fast"
+    assert created_clients == 1
+    assert seen_bodies[0]["thinking"] == {"type": "disabled"}
+    assert seen_bodies[1]["thinking"] == {"type": "disabled"}
+
+

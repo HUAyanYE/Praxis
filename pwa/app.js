@@ -67,10 +67,12 @@ const state = {
   pendingAction: null,
   activeReqId: null,
   streamsByReq: new Map(),
+  interruptedReqs: new Set(),
   pendingRpcs: new Map(),
   handshakeCtx: null,
   sendQueue: Promise.resolve(),
   rehandshakeRetries: 0,
+  lastHistoryKey: "",
 };
 
 function setStatusBadge(text, level) {
@@ -121,7 +123,16 @@ function createStreamingAssistantBubble() {
 
   wrap.append(reasoningDetails, toolsEl, textEl);
   appendMessageEl(wrap);
-  return { wrap, reasoningDetails, reasoningBody, toolsEl, textEl, hasText: false };
+  return {
+    wrap,
+    reasoningDetails,
+    reasoningSummary: summary,
+    reasoningBody,
+    reasoningChars: 0,
+    toolsEl,
+    textEl,
+    hasText: false,
+  };
 }
 
 function renderOutboundEvent(ev) {
@@ -446,6 +457,62 @@ async function startHandshake() {
   });
 }
 
+function formatShortTs(isoStr) {
+  try {
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "";
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}`;
+  } catch {
+    return "";
+  }
+}
+
+function renderHistorySync(items, latestDigest) {
+  if (state.activeReqId) return;
+  const list = Array.isArray(items) ? items : [];
+  const lastItem = list.length ? list[list.length - 1] : null;
+  const key = `${latestDigest ? latestDigest.digest_id : ""}|${list.length}|${
+    lastItem ? `${lastItem.role}:${lastItem.content.length}:${lastItem.content.slice(-32)}` : ""
+  }`;
+  if (els.timeline.childElementCount > 0 && key === state.lastHistoryKey) {
+    return;
+  }
+  state.lastHistoryKey = key;
+  els.timeline.replaceChildren();
+
+  if (latestDigest && latestDigest.summary) {
+    const details = document.createElement("details");
+    details.className = "history-divider";
+    const summary = document.createElement("summary");
+    const tsLabel = formatShortTs(latestDigest.ts);
+    summary.textContent = tsLabel
+      ? `上次对话已自动归档 (${tsLabel}) · 点击查看摘要`
+      : "上次对话已自动归档 · 点击查看摘要";
+    const body = document.createElement("div");
+    body.className = "history-divider-body";
+    let text = latestDigest.summary;
+    if (Array.isArray(latestDigest.decisions) && latestDigest.decisions.length > 0) {
+      text += `\n决策要点:\n${latestDigest.decisions.map((d) => `• ${d}`).join("\n")}`;
+    }
+    body.textContent = text;
+    details.append(summary, body);
+    els.timeline.appendChild(details);
+  }
+
+  for (const item of list) {
+    if (!item || !item.content) continue;
+    const div = document.createElement("div");
+    div.className = item.role === "user" ? "msg msg-user" : "msg msg-assistant";
+    div.textContent = item.content;
+    els.timeline.appendChild(div);
+  }
+  scrollTimeline();
+}
+
 async function handleDecryptedHostMsg(msg) {
   if (msg.client_state) {
     updateClientState(msg.client_state);
@@ -454,12 +521,20 @@ async function handleDecryptedHostMsg(msg) {
     state.activeModel = msg.status.active_model;
   }
 
+  if (msg.op === "history_sync") {
+    renderHistorySync(msg.history_items, msg.latest_digest);
+    return;
+  }
+
   if (msg.op === "text_delta" && msg.req_id) {
     const stream = state.streamsByReq.get(msg.req_id);
     if (stream) {
       if (!stream.hasText) {
         stream.textEl.textContent = "";
         stream.hasText = true;
+        if (stream.reasoningChars > 0) {
+          stream.reasoningSummary.textContent = `思考过程（共 ${stream.reasoningChars} 字）`;
+        }
       }
       stream.textEl.textContent += msg.delta || "";
       scrollTimeline();
@@ -470,8 +545,11 @@ async function handleDecryptedHostMsg(msg) {
   if (msg.op === "reasoning_delta" && msg.req_id) {
     const stream = state.streamsByReq.get(msg.req_id);
     if (stream) {
+      const delta = msg.delta || "";
       stream.reasoningDetails.hidden = false;
-      stream.reasoningBody.textContent += msg.delta || "";
+      stream.reasoningBody.textContent += delta;
+      stream.reasoningChars += delta.length;
+      stream.reasoningSummary.textContent = `思考中（已生成 ${stream.reasoningChars} 字 · 点击展开）`;
     }
     return;
   }
@@ -481,6 +559,9 @@ async function handleDecryptedHostMsg(msg) {
     if (stream) {
       stream.toolsEl.hidden = false;
       stream.toolsEl.textContent += `→ ${msg.tool_name}(${msg.tool_args_json || "{}"})\n`;
+      if (!stream.hasText) {
+        stream.textEl.textContent = `正在调用 ${msg.tool_name}...`;
+      }
       scrollTimeline();
     }
     return;
@@ -494,6 +575,10 @@ async function handleDecryptedHostMsg(msg) {
   }
 
   if (msg.op === "outbound_events") {
+    if (msg.req_id && state.interruptedReqs.has(msg.req_id)) {
+      state.interruptedReqs.delete(msg.req_id);
+      return;
+    }
     const stream = msg.req_id ? state.streamsByReq.get(msg.req_id) : null;
     if (msg.req_id) {
       state.streamsByReq.delete(msg.req_id);
@@ -536,6 +621,10 @@ async function handleDecryptedHostMsg(msg) {
   }
 
   if (msg.op === "error") {
+    if (msg.req_id && state.interruptedReqs.has(msg.req_id)) {
+      state.interruptedReqs.delete(msg.req_id);
+      return;
+    }
     if (msg.req_id && state.streamsByReq.has(msg.req_id)) {
       const s = state.streamsByReq.get(msg.req_id);
       s.textEl.textContent = `错误: ${msg.error || "请求失败"}`;
@@ -566,6 +655,7 @@ function resetInFlightOnDisconnect(reason) {
   }
   state.pendingRpcs.clear();
   state.streamsByReq.clear();
+  state.interruptedReqs.clear();
   state.activeReqId = null;
   els.btnSend.hidden = false;
   els.btnStop.hidden = true;
@@ -919,6 +1009,10 @@ els.composer.addEventListener("submit", async (e) => {
         await sendEncrypted({ req_id: `c_${randomHex(6)}`, op: "control", action: "cancel_pending", args: {} });
         return;
       }
+      if (cmd === "/flush") {
+        await sendEncrypted({ req_id: `c_${randomHex(6)}`, op: "control", action: "flush", args: {} });
+        return;
+      }
       renderOutboundEvent({
         kind: "digest_notice",
         title: "未知命令",
@@ -927,13 +1021,26 @@ els.composer.addEventListener("submit", async (e) => {
       return;
     }
 
+    // Full-duplex Barge-in Steering: if a reply is still streaming, mark it interrupted & steer!
+    if (state.activeReqId) {
+      const prevId = state.activeReqId;
+      state.interruptedReqs.add(prevId);
+      const prevStream = state.streamsByReq.get(prevId);
+      state.streamsByReq.delete(prevId);
+      if (prevStream) {
+        prevStream.textEl.textContent = prevStream.hasText
+          ? `${prevStream.textEl.textContent}\n[已打断转向]`
+          : "[已打断转向]";
+      }
+    }
+
     state.pendingAttachments = [];
     renderAttachStrip();
     addUserBubble(text, attachments);
     const reqId = `t_${randomHex(6)}`;
     state.activeReqId = reqId;
     state.streamsByReq.set(reqId, createStreamingAssistantBubble());
-    els.btnSend.hidden = true;
+    els.btnSend.hidden = false;
     els.btnStop.hidden = false;
     await sendEncrypted({ req_id: reqId, op: "chat", text, attachments });
   } catch (err) {
@@ -947,6 +1054,14 @@ els.btnStop.addEventListener("click", async () => {
   if (!state.activeReqId) return;
   const tid = state.activeReqId;
   state.activeReqId = null;
+  state.interruptedReqs.add(tid);
+  const prevStream = state.streamsByReq.get(tid);
+  state.streamsByReq.delete(tid);
+  if (prevStream) {
+    prevStream.textEl.textContent = prevStream.hasText
+      ? `${prevStream.textEl.textContent}\n[已停止]`
+      : "[已停止]";
+  }
   els.btnSend.hidden = false;
   els.btnStop.hidden = true;
   try {
@@ -1059,5 +1174,17 @@ async function bootstrap() {
     showPairView();
   }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !state.pairing) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    state.reconnectMs = 1000;
+    connectRelay();
+    return;
+  }
+  if (state.session && !state.activeReqId) {
+    sendEncrypted({ req_id: `h_${randomHex(6)}`, op: "history" }).catch(() => {});
+  }
+});
 
 bootstrap();

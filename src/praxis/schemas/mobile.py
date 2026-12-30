@@ -8,7 +8,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from praxis.schemas.channel import ChannelOutboundEvent, ControlActionKind
-from praxis.schemas.runtime import ClientStateSnapshot, DaemonStatusSnapshot
+from praxis.schemas.runtime import (
+    ChatHistoryItem,
+    ClientStateSnapshot,
+    DaemonStatusSnapshot,
+    HistoryDigestBanner,
+)
 from praxis.schemas.signal import AttachmentRef
 
 
@@ -140,6 +145,7 @@ class EncryptedEnvelopePayload(BaseModel):
 MobileClientOp = Literal[
     "ping",
     "status",
+    "history",
     "chat",
     "control",
     "decision",
@@ -151,6 +157,7 @@ MobileClientOp = Literal[
 MobileHostOp = Literal[
     "pong",
     "status",
+    "history_sync",
     "text_delta",
     "reasoning_delta",
     "tool_call",
@@ -199,6 +206,8 @@ class MobileHostPlaintext(BaseModel):
     tool_name: str = ""
     tool_args_json: str = ""
     events: list[ChannelOutboundEvent] = Field(default_factory=list[ChannelOutboundEvent])
+    history_items: list[ChatHistoryItem] = Field(default_factory=list[ChatHistoryItem])
+    latest_digest: HistoryDigestBanner | None = None
     status: DaemonStatusSnapshot | None = None
     client_state: ClientStateSnapshot | None = None
     attachment: AttachmentRef | None = None

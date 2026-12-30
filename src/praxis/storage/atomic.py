@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from pathlib import Path
+
+from praxis.errors import SandboxError
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
@@ -118,3 +121,35 @@ def atomic_write_text(
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _git_run(repo_dir: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def ensure_info_exclude(repo_dir: Path, pattern: str) -> None:
+    """Ensure `pattern` is present in `<git-common-dir>/info/exclude` atomically."""
+    res = _git_run(repo_dir, ["rev-parse", "--git-common-dir"])
+    if res.returncode != 0:
+        raise SandboxError(f"Failed to resolve git common dir: {res.stderr.strip()}")
+    common_raw = Path(res.stdout.strip())
+    common_dir = common_raw if common_raw.is_absolute() else (repo_dir / common_raw).resolve()
+    exclude_file = common_dir / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(exclude_file):
+        existing = (
+            exclude_file.read_text(encoding="utf-8", errors="replace")
+            if exclude_file.exists()
+            else ""
+        )
+        existing_lines = {ln.strip() for ln in existing.splitlines()}
+        if pattern not in existing_lines:
+            prefix = existing if (not existing or existing.endswith("\n")) else existing + "\n"
+            atomic_write_text(exclude_file, f"{prefix}{pattern}\n")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import sys
 import time
@@ -496,6 +497,19 @@ async def test_mobile_e2ee_gateway_full_flow_over_live_ws_relay(tmp_path: Path) 
                         got_final = True
                 assert "".join(deltas) == "Encrypted reply!"
 
+                # 4b. Request encrypted history_sync and confirm live turns are restored!
+                await _send_plain(MobileClientPlaintext(req_id="hist1", op="history"))
+                h_msg = await asyncio.wait_for(_recv_plain(), timeout=5.0)
+                assert h_msg.op == "history_sync"
+                assert any(
+                    item.role == "user" and "TOP_SECRET_MOBILE_PROMPT_9911" in item.content
+                    for item in h_msg.history_items
+                )
+                assert any(
+                    item.role == "assistant" and item.content == "Encrypted reply!"
+                    for item in h_msg.history_items
+                )
+
                 # 5. H4 regression: Replaying captured hello is rejected & leaves session alive!
                 await cws.send(hello_wire)
                 replay_ack = json.loads(await asyncio.wait_for(cws.recv(), timeout=5.0))["payload"]
@@ -636,3 +650,489 @@ async def test_remote_e2ee_owned_blocks_high_risk_host_cmd_by_default(tmp_path: 
         isinstance(ev, DigestNoticeEvent) and "Blocked" in ev.title for ev in events
     ), events
     assert q.get(ticket.approval_id).status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_daemon_idle_auto_flush_and_history_sync_digest(tmp_path: Path) -> None:
+    """Idle/cross-day auto-flush settles epoch_digest silently & exposes it via history_sync."""
+    from datetime import timedelta
+
+    from praxis.runtime import DaemonClient
+
+    class _DigestLLM(_FakeMobileLLM):
+        async def complete_json(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[Any],
+            temperature: float = 0.0,
+        ) -> LLMResult[Any]:
+            _ = (system_prompt, user_prompt, temperature)
+            fields = getattr(response_model, "model_fields", {})
+            if "summary" in fields:
+                payload: dict[str, Any] = {
+                    "summary": "讨论了移动端自动归档与历史同步。",
+                    "decisions": ["启用空闲30分钟自动归档"],
+                }
+            else:
+                payload = {}
+            return LLMResult(
+                parsed=response_model.model_validate(payload),
+                raw_text=json.dumps(payload, ensure_ascii=False),
+                usage=LLMUsage(prompt_tokens=4, completion_tokens=4, latency_ms=2),
+            )
+
+    home = tmp_path / "home"
+    wiki_dir = tmp_path / "wiki"
+    log_dir = tmp_path / "log"
+    for d in (home, wiki_dir, log_dir):
+        d.mkdir()
+
+    cfg = PraxisConfig.model_validate(
+        {
+            "paths": {"wiki_dir": str(wiki_dir), "log_dir": str(log_dir)},
+            "runtime": {"idle_flush_minutes": 30},
+        }
+    )
+    tz = cfg.timezone.zoneinfo()
+    log_store = LogStore(log_dir, tz)
+    log_store.ensure_dirs()
+    state_store = StateStore(home / "active-state.yaml", home / "distill-queue.json")
+    llm = _DigestLLM()
+    engine = ChatEngine(
+        config=cfg,
+        log_store=log_store,
+        index_db=IndexDB(log_dir),
+        wiki_reader=WikiReader(wiki_dir),
+        state_store=state_store,
+        llm_client=llm,
+        projector=Projector(cfg, log_store, state_store, llm),
+    )
+    crouter = ChannelRouter(engine=engine, blob_store=BlobStore(blobs_dir_for(home)), home=home)
+    ipc_addr = (
+        rf"\\.\pipe\praxis-idle-{uuid.uuid4().hex[:10]}"
+        if sys.platform == "win32"
+        else str(tmp_path / "idle.sock")
+    )
+    daemon = PraxisDaemon(
+        home=home,
+        config=cfg,
+        router=crouter,
+        scheduler_enabled=False,
+        ipc_address=ipc_addr,
+    )
+    serve_task = asyncio.create_task(daemon.serve())
+    try:
+        for _ in range(40):
+            if load_runtime_descriptor(home) is not None:
+                break
+            await asyncio.sleep(0.05)
+
+        # Simulate a mobile conversation turn
+        await engine.send_user_message("记住这个手机端想法：自动沉淀不加按钮")
+        assert engine.user_turns_in_epoch == 1
+        assert engine.last_turn_at is not None
+
+        # Not idle yet -> must NOT flush prematurely
+        assert await daemon.maybe_auto_flush_idle() is False
+        assert engine.user_turns_in_epoch == 1
+
+        # Simulate 31 minutes of idle -> auto-flush settles digest & preserves overlap!
+        engine.last_turn_at = engine.now() - timedelta(minutes=31)
+        assert await daemon.maybe_auto_flush_idle() is True
+        assert engine.user_turns_in_epoch == 0
+        assert engine.last_turn_at is None
+
+        # Attached client fetches history -> sees BOTH archived digest banner AND overlap turns!
+        client = await DaemonClient.connect(home, role="local")
+        try:
+            items, digest = await client.get_history(max_messages=20)
+            assert digest is not None
+            assert "移动端自动归档" in digest.summary
+            assert any("自动沉淀不加按钮" in it.content for it in items)
+        finally:
+            await client.close()
+    finally:
+        daemon.request_shutdown(force=True)
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_chat_engine_parallel_tools_and_barge_in_cancellation(tmp_path: Path) -> None:
+    """ChatEngine runs multi-tool turns concurrently and preserves partial reply on barge-in."""
+    from praxis.llm.client import ToolCall
+
+    wiki_dir = tmp_path / "wiki"
+    log_dir = tmp_path / "log"
+    wiki_dir.mkdir()
+    log_dir.mkdir()
+    cfg = PraxisConfig.model_validate(
+        {"paths": {"wiki_dir": str(wiki_dir), "log_dir": str(log_dir)}}
+    )
+    tz = cfg.timezone.zoneinfo()
+    log_store = LogStore(log_dir, tz)
+    log_store.ensure_dirs()
+    state_store = StateStore(tmp_path / "active-state.yaml", tmp_path / "distill-queue.json")
+
+    class _ParallelAndBargeInLLM(_FakeMobileLLM):
+        def __init__(self) -> None:
+            self.turn_no = 0
+            self.gate = asyncio.Event()
+            self.started_turn2 = asyncio.Event()
+
+        async def chat_turn(
+            self,
+            *,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            temperature: float = 0.3,
+            on_text_delta: Any = None,
+            on_reasoning_delta: Any = None,
+        ) -> ChatTurnResult:
+            _ = (tools, temperature, on_reasoning_delta)
+            self.turn_no += 1
+            if self.turn_no == 1:
+                return ChatTurnResult(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="tc_a", name="read_wiki", arguments_json='{"path":"a.md"}'),
+                        ToolCall(id="tc_b", name="read_wiki", arguments_json='{"path":"b.md"}'),
+                    ],
+                    usage=LLMUsage(prompt_tokens=10, completion_tokens=5, latency_ms=2),
+                )
+            if self.turn_no == 2:
+                return ChatTurnResult(
+                    content="parallel_done",
+                    tool_calls=[],
+                    usage=LLMUsage(prompt_tokens=12, completion_tokens=6, latency_ms=2),
+                )
+            if self.turn_no == 3:
+                if on_text_delta is not None:
+                    on_text_delta("前半句回复")
+                self.started_turn2.set()
+                await self.gate.wait()
+                return ChatTurnResult(content="never", tool_calls=[], usage=LLMUsage())
+            # Turn 4: verify interrupted assistant message is preserved in history
+            assert any("[已由用户打断]" in str(m.get("content", "")) for m in messages)
+            return ChatTurnResult(
+                content="steered_ok",
+                tool_calls=[],
+                usage=LLMUsage(prompt_tokens=15, completion_tokens=4, latency_ms=2),
+            )
+
+    llm = _ParallelAndBargeInLLM()
+    engine = ChatEngine(
+        config=cfg,
+        log_store=log_store,
+        index_db=IndexDB(log_dir),
+        wiki_reader=WikiReader(wiki_dir),
+        state_store=state_store,
+        llm_client=llm,
+        projector=Projector(cfg, log_store, state_store, llm),
+    )
+
+    # 1. Verify two tool calls execute concurrently using a 2-party barrier
+    arrived = 0
+    both_entered = asyncio.Event()
+
+    async def _fake_exec_tool(name: str, args_json: str) -> str:
+        nonlocal arrived
+        arrived += 1
+        if arrived >= 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        return f"ok:{name}:{args_json}"
+
+    engine._execute_tool = _fake_exec_tool  # type: ignore[method-assign]
+    r_par = await engine.send_user_message("同时查两个文档")
+    assert r_par == "parallel_done"
+    assert arrived == 2
+
+    # 2. Verify mid-stream CancelledError preserves partial text + [已由用户打断]
+    seen_deltas: list[str] = []
+    t_cancel = asyncio.create_task(
+        engine.send_user_message("讲个长故事", on_text_delta=seen_deltas.append)
+    )
+    await asyncio.wait_for(llm.started_turn2.wait(), timeout=2.0)
+    t_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+
+    assert seen_deltas == ["前半句回复"]
+    assert engine.messages[-1]["role"] == "assistant"
+    assert "前半句回复" in str(engine.messages[-1]["content"])
+    assert "[已由用户打断]" in str(engine.messages[-1]["content"])
+
+    # Follow-up steering turn sees clean alternating history including interrupted turn
+    r_steer = await engine.send_user_message("算了换个话题")
+    assert r_steer == "steered_ok"
+
+
+@pytest.mark.asyncio
+async def test_mobile_gateway_barge_in_steering_and_micro_batching(tmp_path: Path) -> None:
+    """New mobile chat op preempts active stream immediately and micro-batches rapid deltas."""
+    home = tmp_path / "home"
+    wiki_dir = tmp_path / "wiki"
+    log_dir = tmp_path / "log"
+    for d in (home, wiki_dir, log_dir):
+        d.mkdir()
+
+    cfg = PraxisConfig.model_validate(
+        {"paths": {"wiki_dir": str(wiki_dir), "log_dir": str(log_dir)}}
+    )
+    tz = cfg.timezone.zoneinfo()
+    log_store = LogStore(log_dir, tz)
+    log_store.ensure_dirs()
+    state_store = StateStore(home / "active-state.yaml", home / "distill-queue.json")
+
+    first_started = asyncio.Event()
+
+    class _BargeInMobileLLM(_FakeMobileLLM):
+        async def chat_turn(
+            self,
+            *,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            temperature: float = 0.3,
+            on_text_delta: Any = None,
+            on_reasoning_delta: Any = None,
+        ) -> ChatTurnResult:
+            _ = (tools, temperature, on_reasoning_delta)
+            last_user = str(messages[-1].get("content", ""))
+            if "slow_first" in last_user:
+                if on_text_delta is not None:
+                    on_text_delta("慢速开头...")
+                first_started.set()
+                await asyncio.sleep(30.0)
+                return ChatTurnResult(content="慢速开头...", tool_calls=[], usage=LLMUsage())
+            # Emit many rapid 1-char deltas to exercise 0ms first-token + 30ms micro-batching
+            reply = "转向成功：全双工流式响应完整到达！"
+            if on_text_delta is not None:
+                for ch in reply:
+                    on_text_delta(ch)
+            return ChatTurnResult(
+                content=reply,
+                tool_calls=[],
+                usage=LLMUsage(prompt_tokens=10, completion_tokens=10, latency_ms=2),
+            )
+
+    llm = _BargeInMobileLLM()
+    engine = ChatEngine(
+        config=cfg,
+        log_store=log_store,
+        index_db=IndexDB(log_dir),
+        wiki_reader=WikiReader(wiki_dir),
+        state_store=state_store,
+        llm_client=llm,
+        projector=Projector(cfg, log_store, state_store, llm),
+    )
+    crouter = ChannelRouter(engine=engine, blob_store=BlobStore(blobs_dir_for(home)), home=home)
+    ipc_addr = (
+        rf"\\.\pipe\praxis-barge-{uuid.uuid4().hex[:10]}"
+        if sys.platform == "win32"
+        else str(tmp_path / "barge.sock")
+    )
+    daemon = PraxisDaemon(
+        home=home,
+        config=cfg,
+        router=crouter,
+        scheduler_enabled=False,
+        ipc_address=ipc_addr,
+    )
+
+    host_ws_ref: dict[str, Any] = {}
+    client_ws_ref: dict[str, Any] = {}
+
+    async def _relay_handler(ws: Any) -> None:
+        reg = json.loads(await ws.recv())
+        if reg["role"] == "host":
+            host_ws_ref["ws"] = ws
+            await ws.send(json.dumps({"type": "registered", "role": "host"}))
+            async for raw in ws:
+                data = json.loads(raw)
+                if data.get("type") == "relay":
+                    cws = client_ws_ref.get(data["to"])
+                    if cws is not None:
+                        await cws.send(
+                            json.dumps(
+                                {"type": "relay", "from": "host", "payload": data["payload"]}
+                            )
+                        )
+        else:
+            did = reg["device_id"]
+            client_ws_ref[did] = ws
+            await ws.send(
+                json.dumps(
+                    {"type": "registered", "role": "client", "host_online": "ws" in host_ws_ref}
+                )
+            )
+            async for raw in ws:
+                data = json.loads(raw)
+                if data.get("type") == "relay" and data.get("to") == "host":
+                    hws = host_ws_ref.get("ws")
+                    if hws is not None:
+                        await hws.send(
+                            json.dumps(
+                                {"type": "relay", "from": did, "payload": data["payload"]}
+                            )
+                        )
+
+    serve_task = asyncio.create_task(daemon.serve())
+    gw: MobileE2EEGateway | None = None
+    gw_task: asyncio.Task[None] | None = None
+    try:
+        for _ in range(40):
+            if load_runtime_descriptor(home) is not None:
+                break
+            await asyncio.sleep(0.05)
+
+        async with websockets.serve(_relay_handler, "127.0.0.1", 0) as ws_srv:
+            port = ws_srv.sockets[0].getsockname()[1]
+            relay_url = f"ws://127.0.0.1:{port}/ws"
+            gw = MobileE2EEGateway(
+                home=home,
+                config=cfg,
+                relay_url=relay_url,
+                relay_host_token="tok",
+            )
+            offer = gw.store.create_pairing_offer(
+                relay_url=relay_url, now=datetime.now(tz), device_name_hint="barge"
+            )
+            gw_task = asyncio.create_task(gw.run_forever())
+            for _ in range(40):
+                if "ws" in host_ws_ref:
+                    break
+                await asyncio.sleep(0.05)
+
+            dev_priv, dev_pub = generate_p256_keypair()
+            dev_id = "dev_barge_test"
+            async with websockets.connect(relay_url) as cws:
+                await cws.send(
+                    json.dumps(
+                        {
+                            "type": "register",
+                            "role": "client",
+                            "host_id": offer.host_id,
+                            "device_id": dev_id,
+                        }
+                    )
+                )
+                assert json.loads(await cws.recv())["host_online"] is True
+
+                # Pair
+                proof = compute_pair_proof(offer.pair_token, offer.host_id, dev_id, dev_pub)
+                p_sig = sign_p1363(
+                    dev_priv, pair_req_transcript(offer.host_id, dev_id, dev_pub, proof)
+                )
+                await cws.send(
+                    json.dumps(
+                        {
+                            "type": "relay",
+                            "to": "host",
+                            "payload": {
+                                "kind": "pair_req",
+                                "pair_proof_b64": b64u_encode(proof),
+                                "device_id": dev_id,
+                                "device_name": "barge",
+                                "device_pub_b64": b64u_encode(dev_pub),
+                                "sig_b64": b64u_encode(p_sig),
+                            },
+                        }
+                    )
+                )
+                assert json.loads(await cws.recv())["payload"]["ok"] is True
+
+                # Handshake
+                c_eph_priv, c_eph_pub = generate_p256_keypair()
+                c_nonce = generate_nonce_16()
+                ts_ms = int(time.time() * 1000)
+                h_sig = sign_p1363(
+                    dev_priv,
+                    handshake_c2h_transcript(offer.host_id, dev_id, c_eph_pub, c_nonce, ts_ms),
+                )
+                await cws.send(
+                    json.dumps(
+                        {
+                            "type": "relay",
+                            "to": "host",
+                            "payload": {
+                                "kind": "hello",
+                                "device_id": dev_id,
+                                "c_eph_pub_b64": b64u_encode(c_eph_pub),
+                                "c_nonce_b64": b64u_encode(c_nonce),
+                                "ts_ms": ts_ms,
+                                "sig_b64": b64u_encode(h_sig),
+                            },
+                        }
+                    )
+                )
+                hack = json.loads(await cws.recv())["payload"]
+                assert hack["ok"] is True
+                k_c2h, k_h2c = derive_session_keys(
+                    my_eph_priv=c_eph_priv,
+                    peer_eph_pub_raw=b64u_decode(hack["h_eph_pub_b64"]),
+                    c_nonce=c_nonce,
+                    h_nonce=b64u_decode(hack["h_nonce_b64"]),
+                )
+                cipher = E2EESessionCipher(
+                    host_id=offer.host_id,
+                    device_id=dev_id,
+                    role="client",
+                    k_c2h=k_c2h,
+                    k_h2c=k_h2c,
+                )
+
+                async def _send_enc(obj: dict[str, Any]) -> None:
+                    seq, ct = cipher.encrypt_bytes(json.dumps(obj).encode("utf-8"))
+                    await cws.send(
+                        json.dumps(
+                            {
+                                "type": "relay",
+                                "to": "host",
+                                "payload": {"kind": "enc", "seq": seq, "ct": ct},
+                            }
+                        )
+                    )
+
+                async def _recv_enc() -> dict[str, Any]:
+                    raw = json.loads(await asyncio.wait_for(cws.recv(), timeout=5.0))
+                    p = raw["payload"]
+                    pt = cipher.decrypt_bytes(int(p["seq"]), str(p["ct"]))
+                    return json.loads(pt.decode("utf-8"))
+
+                # Drain initial status pushed on handshake (history is empty)
+                init_msg = await _recv_enc()
+                assert init_msg["op"] == "status"
+
+                # Start slow Turn 1
+                await _send_enc({"req_id": "req_1", "op": "chat", "text": "slow_first"})
+                await asyncio.wait_for(first_started.wait(), timeout=3.0)
+
+                # Immediately barge in with Turn 2 (no explicit cancel_req needed!)
+                await _send_enc({"req_id": "req_2", "op": "chat", "text": "steer_second"})
+
+                req2_deltas: list[str] = []
+                req2_final: dict[str, Any] | None = None
+                for _ in range(40):
+                    m = await _recv_enc()
+                    if m.get("req_id") == "req_2" and m.get("op") == "text_delta":
+                        req2_deltas.append(str(m.get("delta", "")))
+                    elif m.get("req_id") == "req_2" and m.get("op") == "outbound_events":
+                        req2_final = m
+                        break
+
+                assert req2_final is not None
+                # First token flushed immediately + remaining micro-batched -> full exact text!
+                assert "".join(req2_deltas) == "转向成功：全双工流式响应完整到达！"
+                assert len(req2_deltas) < len("转向成功：全双工流式响应完整到达！")
+    finally:
+        if gw is not None:
+            gw.request_stop()
+        if gw_task is not None:
+            gw_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await gw_task
+        daemon.request_shutdown(force=True)
+        await asyncio.wait_for(serve_task, timeout=5.0)
+

@@ -16,10 +16,9 @@ from pathlib import Path
 
 from praxis.errors import PathTraversalError, PraxisError, SandboxError
 from praxis.schemas.signal import AttachmentKind, AttachmentRef
-from praxis.storage.atomic import file_lock
+from praxis.storage.atomic import ensure_info_exclude, file_lock
 from praxis.storage.log_store import new_ulid
 from praxis.storage.path_guard import safe_resolve_under
-from praxis.workers.sandbox import ensure_info_exclude
 
 ATTACHMENTS_WORKTREE_DIRNAME = ".praxis_attachments"
 DEFAULT_MAX_BLOB_BYTES = 50 * 1024 * 1024

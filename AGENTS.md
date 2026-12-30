@@ -37,4 +37,5 @@
 
 ## 3. 文档与代码修改规范
 - 任何架构边界或主航道变更必须同步修订 [01-architecture.md](docs/01-architecture.md) 及对应文档，坚持整体语义重写而非打补丁式堆砌；
+- 新增或重构 `src/praxis/` 模块时，须同步维护活架构声明 [architecture-map.yaml](docs/architecture-map.yaml) 并执行 `praxis map --build` 更新离线交互图谱 [architecture-map.html](docs/architecture-map.html)（`pytest` 会强制校验零漂移）；
 - 每次提交前须通过全量 `pytest`、`ruff` 与 `pyright` strict 检查，且在用户显式确认后再执行 `git commit`。

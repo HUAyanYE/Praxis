@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -56,6 +56,7 @@ class LLMProviderConfig(BaseModel):
     max_completion_tokens: int = Field(default=65_536, ge=256)
     max_retries: int = Field(default=2, ge=0, le=5)
     supports_json_schema: bool = False
+    extra_body: dict[str, Any] = Field(default_factory=dict)
     input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
     output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
 
@@ -253,6 +254,7 @@ class RuntimeConfig(BaseModel):
 
     sync_interval_sec: int = Field(default=300, ge=0, le=86_400)
     recommend_on_sync: bool = True
+    idle_flush_minutes: int = Field(default=30, ge=0, le=1440)
     graceful_shutdown_sec: float = Field(default=10.0, gt=0.0, le=120.0)
 
 
@@ -433,6 +435,7 @@ def load_config(home: Path | None = None) -> PraxisConfig:
         raise ConfigError(
             f"Config file not found at {cfg_file}. Run `praxis init` first."
         )
+    raw_bytes = b""
     try:
         raw_bytes = cfg_file.read_bytes()
         # utf-8-sig strips a BOM if present; a bare BOM otherwise reaches

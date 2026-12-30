@@ -1,4 +1,4 @@
-const CACHE_NAME = "praxis-pwa-v2";
+const CACHE_NAME = "praxis-pwa-v4";
 const SHELL_ASSETS = [
   "/",
   "/styles.css",

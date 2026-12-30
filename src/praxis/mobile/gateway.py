@@ -94,6 +94,7 @@ class _ActiveMobileSession:
     meta: ChannelMeta
     hello_ts_ms: int = 0
     bad_aead_count: int = 0
+    active_chat_req_id: str | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     uploads: dict[str, _PendingUpload] = field(default_factory=dict[str, _PendingUpload])
     in_flight: dict[str, asyncio.Task[None]] = field(
@@ -404,7 +405,7 @@ class MobileE2EEGateway:
             )
             await self._send_to_device(sender_id, ack.model_dump(mode="json"))
 
-            # Immediately push initial encrypted status + client_state + any queued handoff events
+            # Immediately push initial encrypted status + recent history + queued handoff events
             await self._send_encrypted(
                 session,
                 MobileHostPlaintext(
@@ -413,6 +414,18 @@ class MobileE2EEGateway:
                     client_state=state_snap,
                 ),
             )
+            with contextlib.suppress(Exception):
+                h_items, h_digest = await daemon_client.get_history(max_messages=40)
+                if h_items or h_digest is not None:
+                    await self._send_encrypted(
+                        session,
+                        MobileHostPlaintext(
+                            op="history_sync",
+                            history_items=h_items,
+                            latest_digest=h_digest,
+                            client_state=daemon_client.last_client_state,
+                        ),
+                    )
             queued = daemon_client.drain_pushed_events()
             if queued:
                 await self._send_encrypted(
@@ -504,9 +517,25 @@ class MobileE2EEGateway:
             )
             return
 
+        # Full-duplex Barge-in Steering: a new chat message immediately preempts an active stream!
+        if msg.op == "chat" and session.active_chat_req_id:
+            prev_id = session.active_chat_req_id
+            prev_t = session.in_flight.get(prev_id)
+            if prev_t is not None and not prev_t.done():
+                prev_t.cancel()
+                await session.daemon_client.cancel_request(prev_id)
+
         task = asyncio.create_task(self._dispatch_plaintext(session, msg))
         session.in_flight[msg.req_id] = task
-        task.add_done_callback(lambda _t, rid=msg.req_id: session.in_flight.pop(rid, None))
+        if msg.op == "chat":
+            session.active_chat_req_id = msg.req_id
+
+        def _cleanup_in_flight(_t: asyncio.Task[None], rid: str = msg.req_id) -> None:
+            session.in_flight.pop(rid, None)
+            if session.active_chat_req_id == rid:
+                session.active_chat_req_id = None
+
+        task.add_done_callback(_cleanup_in_flight)
 
     async def _dispatch_plaintext(
         self,
@@ -530,6 +559,20 @@ class MobileE2EEGateway:
                         op="status",
                         status=st,
                         client_state=cs,
+                    ),
+                )
+                return
+
+            if msg.op == "history":
+                h_items, h_digest = await session.daemon_client.get_history(max_messages=40)
+                await self._send_encrypted(
+                    session,
+                    MobileHostPlaintext(
+                        req_id=msg.req_id,
+                        op="history_sync",
+                        history_items=h_items,
+                        latest_digest=h_digest,
+                        client_state=session.daemon_client.last_client_state,
                     ),
                 )
                 return
@@ -641,10 +684,56 @@ class MobileE2EEGateway:
                 stream_q: asyncio.Queue[MobileHostPlaintext | None] = asyncio.Queue()
 
                 async def _pump() -> None:
+                    # 0ms first-token flush + 30ms micro-batching for rapid SSE deltas
+                    sent_first_text = False
+                    pending_item: MobileHostPlaintext | None = None
                     while True:
-                        item = await stream_q.get()
+                        item = pending_item if pending_item is not None else await stream_q.get()
+                        pending_item = None
                         if item is None:
                             break
+                        if item.op == "text_delta" and not sent_first_text:
+                            sent_first_text = True
+                            with contextlib.suppress(Exception):
+                                await self._send_encrypted(session, item)
+                            continue
+                        if item.op in ("text_delta", "reasoning_delta"):
+                            parts = [item.delta]
+                            total_len = len(item.delta)
+                            deadline = loop.time() + 0.03
+                            while total_len < 128:
+                                rem = deadline - loop.time()
+                                if rem <= 0:
+                                    break
+                                try:
+                                    nxt = await asyncio.wait_for(stream_q.get(), timeout=rem)
+                                except TimeoutError:
+                                    break
+                                if nxt is None:
+                                    pending_item = None
+                                    # Flush coalesced delta first, then exit cleanly
+                                    merged = MobileHostPlaintext(
+                                        req_id=item.req_id,
+                                        op=item.op,
+                                        delta="".join(parts),
+                                    )
+                                    with contextlib.suppress(Exception):
+                                        await self._send_encrypted(session, merged)
+                                    return
+                                if nxt.op == item.op:
+                                    parts.append(nxt.delta)
+                                    total_len += len(nxt.delta)
+                                else:
+                                    pending_item = nxt
+                                    break
+                            merged = MobileHostPlaintext(
+                                req_id=item.req_id,
+                                op=item.op,
+                                delta="".join(parts),
+                            )
+                            with contextlib.suppress(Exception):
+                                await self._send_encrypted(session, merged)
+                            continue
                         with contextlib.suppress(Exception):
                             await self._send_encrypted(session, item)
 
@@ -674,6 +763,7 @@ class MobileE2EEGateway:
                         )
                     )
 
+                cancelled = False
                 try:
                     events = await session.daemon_client.handle_envelope(
                         ChannelInboundEnvelope(
@@ -687,14 +777,22 @@ class MobileE2EEGateway:
                         on_tool_call=_on_tool,
                         req_id=msg.req_id,
                     )
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
                 finally:
-                    stream_q.put_nowait(None)
-                    try:
-                        await asyncio.wait_for(pump_task, timeout=1.0)
-                    except (TimeoutError, asyncio.CancelledError, Exception):
+                    if cancelled:
                         pump_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await pump_task
+                    else:
+                        stream_q.put_nowait(None)
+                        try:
+                            await asyncio.wait_for(pump_task, timeout=1.0)
+                        except (TimeoutError, asyncio.CancelledError, Exception):
+                            pump_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await pump_task
 
                 await self._send_encrypted(
                     session,

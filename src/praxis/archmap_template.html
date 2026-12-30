@@ -1,0 +1,4046 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const s = localStorage.getItem("color-scheme");
+      if (s === "light" || s === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
+    } catch {}
+  </script>
+  <title>__PAGE_TITLE__</title>
+  <style>
+    /* =========================================================================
+       Praxis Living Architecture Manual — Minimalist Paper Technical Reference
+       ========================================================================= */
+    :root {
+      color-scheme: light dark;
+
+      /* Classic fallback tokens (Light — Warm Archival Paper) */
+      --paper-bg: #faf8f4;
+      --sheet: #ffffff;
+      --inset: #f2efe9;
+      --inset-hover: #e9e4da;
+      --rule: #d8d3c8;
+      --rule-strong: #b8b0a0;
+      --ink: #1c1917;
+      --ink-muted: #57534e;
+      --ink-faint: #78716c;
+
+      --accent: #1d4ed8;
+      --accent-soft: #eef3fc;
+      --accent-rule: #bfdbfe;
+
+      --amber: #b45309;
+      --amber-soft: #fef6eb;
+      --amber-rule: #f3d1a0;
+
+      --green: #15803d;
+      --green-soft: #eef8f1;
+      --green-rule: #b8e3c5;
+
+      --crimson: #b91c1c;
+      --crimson-soft: #fef1f1;
+      --crimson-rule: #f5bcbc;
+
+      --mark-bg: #fde68a;
+      --mark-ink: #1c1917;
+
+      --code-bg: #f6f4ef;
+      --code-kw: #1d4ed8;
+      --code-fn: #854d0e;
+      --code-cm: #736d65;
+      --code-str: #15803d;
+
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI",
+        "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+        "Liberation Mono", monospace;
+
+      --radius-sm: 3px;
+      --radius-md: 5px;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    /* Classic dark fallback for engines without light-dark() */
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+        --paper-bg: #141311;
+        --sheet: #1c1a17;
+        --inset: #26231f;
+        --inset-hover: #302c27;
+        --rule: #3a352e;
+        --rule-strong: #544d43;
+        --ink: #ece8e0;
+        --ink-muted: #a8a29e;
+        --ink-faint: #847e77;
+
+        --accent: #60a5fa;
+        --accent-soft: #1a2538;
+        --accent-rule: #2e4568;
+
+        --amber: #f59e0b;
+        --amber-soft: #2c2112;
+        --amber-rule: #5c421c;
+
+        --green: #4ade80;
+        --green-soft: #14271c;
+        --green-rule: #254d36;
+
+        --crimson: #f87171;
+        --crimson-soft: #2d1616;
+        --crimson-rule: #632828;
+
+        --mark-bg: #713f12;
+        --mark-ink: #fef3c7;
+
+        --code-bg: #181613;
+        --code-kw: #93c5fd;
+        --code-fn: #fdba74;
+        --code-cm: #8a837b;
+        --code-str: #86efac;
+      }
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      --paper-bg: #141311;
+      --sheet: #1c1a17;
+      --inset: #26231f;
+      --inset-hover: #302c27;
+      --rule: #3a352e;
+      --rule-strong: #544d43;
+      --ink: #ece8e0;
+      --ink-muted: #a8a29e;
+      --ink-faint: #847e77;
+
+      --accent: #60a5fa;
+      --accent-soft: #1a2538;
+      --accent-rule: #2e4568;
+
+      --amber: #f59e0b;
+      --amber-soft: #2c2112;
+      --amber-rule: #5c421c;
+
+      --green: #4ade80;
+      --green-soft: #14271c;
+      --green-rule: #254d36;
+
+      --crimson: #f87171;
+      --crimson-soft: #2d1616;
+      --crimson-rule: #632828;
+
+      --mark-bg: #713f12;
+      --mark-ink: #fef3c7;
+
+      --code-bg: #181613;
+      --code-kw: #93c5fd;
+      --code-fn: #fdba74;
+      --code-cm: #8a837b;
+      --code-str: #86efac;
+    }
+
+    /* Modern light-dark() unified semantic palette */
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --paper-bg: light-dark(#faf8f4, #141311);
+        --sheet: light-dark(#ffffff, #1c1a17);
+        --inset: light-dark(#f2efe9, #26231f);
+        --inset-hover: light-dark(#e9e4da, #302c27);
+        --rule: light-dark(#d8d3c8, #3a352e);
+        --rule-strong: light-dark(#b8b0a0, #544d43);
+        --ink: light-dark(#1c1917, #ece8e0);
+        --ink-muted: light-dark(#57534e, #a8a29e);
+        --ink-faint: light-dark(#78716c, #847e77);
+
+        --accent: light-dark(#1d4ed8, #60a5fa);
+        --accent-soft: light-dark(#eef3fc, #1a2538);
+        --accent-rule: light-dark(#bfdbfe, #2e4568);
+
+        --amber: light-dark(#b45309, #f59e0b);
+        --amber-soft: light-dark(#fef6eb, #2c2112);
+        --amber-rule: light-dark(#f3d1a0, #5c421c);
+
+        --green: light-dark(#15803d, #4ade80);
+        --green-soft: light-dark(#eef8f1, #14271c);
+        --green-rule: light-dark(#b8e3c5, #254d36);
+
+        --crimson: light-dark(#b91c1c, #f87171);
+        --crimson-soft: light-dark(#fef1f1, #2d1616);
+        --crimson-rule: light-dark(#f5bcbc, #632828);
+
+        --mark-bg: light-dark(#fde68a, #713f12);
+        --mark-ink: light-dark(#1c1917, #fef3c7);
+
+        --code-bg: light-dark(#f6f4ef, #181613);
+        --code-kw: light-dark(#1d4ed8, #93c5fd);
+        --code-fn: light-dark(#854d0e, #fdba74);
+        --code-cm: light-dark(#736d65, #8a837b);
+        --code-str: light-dark(#15803d, #86efac);
+      }
+    }
+
+    /* Non-color theme button branching (follows dark-mode-toggle guidance) */
+    .theme-opt-light { display: none; }
+    .theme-opt-dark { display: inline-flex; align-items: center; gap: 5px; }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-opt-light {
+        display: inline-flex; align-items: center; gap: 5px;
+      }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-opt-dark {
+        display: none;
+      }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-opt-light {
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-opt-dark {
+      display: none;
+    }
+
+    /* Base Reset & Typography */
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      background: var(--paper-bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      margin: 0;
+      padding: 24px 20px 44px;
+      background: var(--paper-bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.6;
+      font-variant-numeric: tabular-nums;
+    }
+
+    button, input {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--ink-muted); }
+    .faint { color: var(--ink-faint); }
+    .num { font-variant-numeric: tabular-nums; }
+    mark {
+      background: var(--mark-bg);
+      color: var(--mark-ink);
+      padding: 0 2px;
+      border-radius: 2px;
+    }
+
+    .page-shell {
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+
+    /* =========================================================================
+       Masthead (Editorial Header)
+       ========================================================================= */
+    .masthead {
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .masthead-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .kicker {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.02em;
+      color: var(--ink-muted);
+      padding: 2px 8px;
+      background: var(--inset);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+    }
+    .utility-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .masthead h1 {
+      margin: 0 0 4px;
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      line-height: 1.3;
+    }
+    .masthead-sub {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink-muted);
+      max-width: 82ch;
+    }
+    .telemetry-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 16px;
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--rule);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .telemetry-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+    }
+    .telemetry-item strong {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .telemetry-sep {
+      color: var(--rule-strong);
+      user-select: none;
+    }
+
+    /* Buttons & Interactive Controls */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.4;
+      background: var(--sheet);
+      color: var(--ink);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover {
+      background: var(--inset);
+      border-color: var(--rule-strong);
+    }
+    .btn-quiet {
+      background: transparent;
+      border-color: transparent;
+      color: var(--ink-muted);
+      padding: 3px 7px;
+      font-size: 11.5px;
+    }
+    .btn-quiet:hover {
+      background: var(--inset);
+      color: var(--ink);
+      border-color: var(--rule);
+    }
+    .btn-accent {
+      color: var(--accent);
+      border-color: var(--accent-rule);
+      background: var(--accent-soft);
+    }
+    .btn-accent:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .btn-copy {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 6px;
+      color: var(--ink-muted);
+      background: var(--inset);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-copy:hover {
+      color: var(--ink);
+      border-color: var(--rule-strong);
+    }
+    .btn-copy[data-copied="true"] {
+      color: var(--green);
+      border-color: var(--green-rule);
+      background: var(--green-soft);
+    }
+    .kbd {
+      display: inline-block;
+      padding: 0 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+      background: var(--inset);
+      border: 1px solid var(--rule);
+      border-radius: 3px;
+    }
+
+    /* Segmented Switch */
+    .seg-group {
+      display: inline-flex;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--inset);
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      border-radius: 2px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .seg-btn:hover { color: var(--ink); }
+    .seg-btn[aria-pressed="true"] {
+      background: var(--sheet);
+      color: var(--ink);
+      border-color: var(--rule);
+    }
+
+    /* Badges & Status Pills */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.5;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--rule);
+      background: var(--inset);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    .badge-accent {
+      background: var(--accent-soft);
+      border-color: var(--accent-rule);
+      color: var(--accent);
+    }
+    .badge-amber {
+      background: var(--amber-soft);
+      border-color: var(--amber-rule);
+      color: var(--amber);
+    }
+    .badge-green {
+      background: var(--green-soft);
+      border-color: var(--green-rule);
+      color: var(--green);
+    }
+    .badge-crimson {
+      background: var(--crimson-soft);
+      border-color: var(--crimson-rule);
+      color: var(--crimson);
+    }
+    button.badge {
+      cursor: pointer;
+    }
+    button.badge:hover {
+      border-color: var(--rule-strong);
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       Primary Tablist & Tabpanels (Modern Tabs + hidden="until-found")
+       ========================================================================= */
+    .primary-nav-bar {
+      margin-top: 2px;
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .primary-tablist {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      gap: 4px;
+      min-width: 0;
+    }
+    .primary-tablist::-webkit-scrollbar { display: none; }
+
+    [role="tab"] {
+      position: relative;
+      flex: none;
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      padding: 11px 14px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    [role="tab"]:hover {
+      color: var(--ink);
+    }
+    [role="tab"][aria-selected="true"] {
+      color: var(--accent);
+    }
+    [role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 2.5px solid var(--accent);
+    }
+
+    /* MANDATORY: zero padding/border/margin/background on [role="tabpanel"] itself */
+    .tabpanels-host {
+      display: block;
+    }
+    [role="tabpanel"] {
+      padding: 0;
+      margin: 0;
+      border: 0;
+      background: transparent;
+    }
+    .panel-inner {
+      padding-top: 18px;
+    }
+
+    /* =========================================================================
+       Layout Primitives & Paper Sheets
+       ========================================================================= */
+    .grid-12 {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+    .col-7 { grid-column: span 7; }
+    .col-5 { grid-column: span 5; }
+    .col-6 { grid-column: span 6; }
+    .col-12 { grid-column: span 12; }
+    @media (max-width: 980px) {
+      .col-7, .col-5, .col-6 { grid-column: span 12; }
+    }
+
+    .stack { display: flex; flex-direction: column; gap: 14px; }
+    .stack-sm { display: flex; flex-direction: column; gap: 8px; }
+    .row-between {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .row-inline {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .sticky-sheet {
+      position: sticky;
+      top: 16px;
+    }
+    @media (max-width: 980px) {
+      .sticky-sheet { position: static; }
+    }
+
+    .sheet {
+      background: var(--sheet);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+    }
+    .sheet-inset {
+      background: var(--inset);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+    }
+    .section-heading {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      color: var(--ink);
+    }
+    .section-kicker {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-faint);
+    }
+
+    /* =========================================================================
+       View 1: Overview — Architecture SVG + Reference Sheet
+       ========================================================================= */
+    .diagram-frame {
+      background: var(--sheet);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+    .diagram-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 16px;
+      background: var(--inset);
+      border-bottom: 1px solid var(--rule);
+    }
+    .diagram-canvas {
+      padding: 12px 10px 8px;
+      background: var(--sheet);
+      overflow-x: auto;
+    }
+    .arch-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 560px;
+      user-select: none;
+    }
+    .svg-organ {
+      cursor: pointer;
+    }
+    .svg-organ .organ-box {
+      fill: var(--sheet);
+      stroke: var(--rule-strong);
+      stroke-width: 1.25;
+    }
+    .svg-organ:hover .organ-box {
+      stroke: var(--accent);
+    }
+    .svg-organ[data-foundation="true"] .organ-box {
+      stroke: var(--amber);
+      stroke-dasharray: 5 3;
+    }
+    .svg-organ[data-selected="true"] .organ-box {
+      fill: var(--accent-soft);
+      stroke: var(--accent);
+      stroke-width: 2;
+      stroke-dasharray: none;
+    }
+    .svg-organ[data-foundation="true"][data-selected="true"] .organ-box {
+      fill: var(--amber-soft);
+      stroke: var(--amber);
+      stroke-width: 2;
+      stroke-dasharray: 5 3;
+    }
+    .svg-organ[data-dimmed="true"] {
+      opacity: 0.58;
+    }
+    .svg-organ[data-dimmed="true"]:hover {
+      opacity: 1;
+    }
+    .svg-edge-group[data-dimmed="true"] {
+      opacity: 0.18;
+    }
+    .diagram-legend {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 14px;
+      padding: 9px 16px;
+      border-top: 1px solid var(--rule);
+      background: var(--inset);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .legend-swatch {
+      display: inline-block;
+      width: 16px;
+      height: 0;
+      vertical-align: middle;
+      margin-right: 4px;
+    }
+
+    /* Selected organ edge callout below diagram */
+    .edge-callout-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 680px) {
+      .edge-callout-grid { grid-template-columns: 1fr; }
+    }
+    .edge-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 8px 10px;
+      background: var(--inset);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+    }
+
+    /* Organ Reference Sheet (Right sticky column) */
+    .inspector-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--inset);
+      overflow: hidden;
+    }
+    .inspector-metric {
+      padding: 7px 8px;
+      border-right: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .inspector-metric:last-child { border-right: 0; }
+    .inspector-metric span { font-size: 11px; color: var(--ink-muted); }
+    .inspector-metric strong { font-family: var(--font-mono); font-size: 13.5px; font-weight: 600; }
+
+    .sub-tablist {
+      display: flex;
+      border-bottom: 1px solid var(--rule);
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .sub-tablist [role="tab"] {
+      padding: 8px 10px 7px;
+      font-size: 12px;
+    }
+
+    .io-def {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 6px 10px;
+      margin: 0;
+      padding: 10px 12px;
+      background: var(--inset);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+    }
+    .io-def dt {
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .io-def dd {
+      margin: 0;
+      color: var(--ink-muted);
+    }
+
+    .iface-card {
+      padding: 9px 11px;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--sheet);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .iface-anchor {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-top: 5px;
+      border-top: 1px solid var(--rule);
+      font-size: 11.5px;
+    }
+
+    pre.code-block {
+      margin: 6px 0 0;
+      padding: 12px 14px;
+      background: var(--code-bg);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.6;
+      overflow-x: auto;
+      color: var(--ink);
+      white-space: pre;
+    }
+    .tok-cm { color: var(--code-cm); font-style: italic; }
+    .tok-kw { color: var(--code-kw); font-weight: 600; }
+    .tok-fn { color: var(--code-fn); }
+    .tok-str { color: var(--code-str); }
+
+    /* Native <details> disclosures */
+    details.paper-details {
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--sheet);
+    }
+    details.paper-details > summary {
+      padding: 8px 11px;
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      user-select: none;
+      font-size: 12.5px;
+    }
+    details.paper-details > summary::-webkit-details-marker { display: none; }
+    details.paper-details > summary::before {
+      content: "▸";
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-faint);
+      flex-shrink: 0;
+      margin-right: 4px;
+    }
+    details.paper-details[open] > summary::before {
+      content: "▾";
+      color: var(--accent);
+    }
+    details.paper-details[open] > summary {
+      border-bottom: 1px solid var(--rule);
+      background: var(--inset);
+    }
+    .details-body {
+      padding: 10px 12px;
+    }
+
+    /* =========================================================================
+       View 2: Locator (Interface & Implementation Index)
+       ========================================================================= */
+    .locator-bar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--paper-bg);
+      padding: 0 0 12px;
+      border-bottom: 1px solid var(--rule);
+      margin-bottom: 16px;
+    }
+    .locator-bar-inner {
+      background: var(--sheet);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .search-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      padding: 8px 12px;
+      background: var(--inset);
+      border: 1px solid var(--rule-strong);
+      border-radius: var(--radius-sm);
+      font-size: 13.5px;
+      color: var(--ink);
+    }
+    .search-input:focus {
+      background: var(--sheet);
+      border-color: var(--accent);
+    }
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .chip {
+      padding: 3px 9px;
+      font-size: 12px;
+      background: var(--sheet);
+      color: var(--ink-muted);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .chip:hover {
+      color: var(--ink);
+      border-color: var(--rule-strong);
+    }
+    .chip[aria-pressed="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+
+    .organ-section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 0;
+      border-bottom: 1.5px solid var(--ink);
+      margin-bottom: 10px;
+    }
+    .group-subhead {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin: 12px 0 6px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .file-card {
+      margin-bottom: 7px;
+      scroll-margin-top: 168px;
+    }
+    .symbol-item {
+      scroll-margin-top: 168px;
+    }
+    .file-card[data-locate-flash="true"] {
+      border-color: var(--accent);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .file-summary-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 6px 10px;
+      min-width: 0;
+      flex: 1;
+    }
+    .file-path-code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent);
+      word-break: break-all;
+    }
+    .symbol-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .symbol-item {
+      padding: 6px 8px;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--paper-bg);
+    }
+    .symbol-item[data-locate-flash="true"] {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .method-list {
+      margin: 6px 0 0 14px;
+      padding-left: 10px;
+      border-left: 1px solid var(--rule-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .method-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .dep-footer {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .link-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 7px;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--inset);
+      color: var(--accent);
+      cursor: pointer;
+      text-align: left;
+    }
+    .link-chip:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    /* =========================================================================
+       Responsive Tables (sticky thead + sticky row th + @container stacking)
+       ========================================================================= */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(560px, 75vh);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--sheet);
+      container-type: inline-size;
+    }
+    .table-wrapper.no-max-h {
+      max-block-size: none;
+    }
+    table.manual-table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 12.5px;
+      text-align: left;
+    }
+    table.manual-table caption {
+      text-align: left;
+      padding: 9px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      background: var(--inset);
+      border-bottom: 1px solid var(--rule);
+      caption-side: top;
+    }
+    table.manual-table thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+    }
+    table.manual-table thead th {
+      background: var(--inset);
+      color: var(--ink-muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--rule-strong);
+      border-right: 1px solid var(--rule);
+      white-space: nowrap;
+    }
+    table.manual-table thead th:last-child { border-right: 0; }
+    table.manual-table tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 1;
+      background: var(--sheet);
+      font-weight: 600;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--rule);
+      border-right: 1px solid var(--rule);
+      vertical-align: top;
+    }
+    table.manual-table tbody td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--rule);
+      border-right: 1px solid var(--rule);
+      vertical-align: top;
+    }
+    table.manual-table tbody td:last-child { border-right: 0; }
+    table.manual-table tbody tr:last-child th,
+    table.manual-table tbody tr:last-child td { border-bottom: 0; }
+    table.manual-table tbody tr:hover th,
+    table.manual-table tbody tr:hover td {
+      background: var(--paper-bg);
+    }
+
+    /* Stacked responsive transformation for data tables */
+    @container (width < 640px) {
+      table.stackable,
+      table.stackable caption,
+      table.stackable thead,
+      table.stackable tbody,
+      table.stackable tr,
+      table.stackable th,
+      table.stackable td {
+        display: block;
+      }
+      table.stackable thead {
+        display: none;
+      }
+      table.stackable tr {
+        margin: 10px;
+        border: 1px solid var(--rule);
+        border-radius: var(--radius-sm);
+        overflow: hidden;
+      }
+      table.stackable tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        background: var(--inset);
+        border-right: 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      table.stackable tbody td {
+        border-right: 0;
+        padding: 7px 10px;
+      }
+      table.stackable td::before {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--ink-muted);
+        margin-right: 6px;
+      }
+      table.stackable td:nth-child(2)::before { content: var(--label-2) "："; }
+      table.stackable td:nth-child(3)::before { content: var(--label-3) "："; }
+      table.stackable td:nth-child(4)::before { content: var(--label-4) "："; }
+      table.stackable td:nth-child(5)::before { content: var(--label-5) "："; }
+      table.stackable td:nth-child(6)::before { content: var(--label-6) "："; }
+    }
+
+    /* =========================================================================
+       View 3: Lifelines (Swimlane SVG + Step / Table Modes)
+       ========================================================================= */
+    .swimlane-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 560px;
+      user-select: none;
+    }
+    .swim-node { cursor: pointer; }
+    .swim-node circle {
+      fill: var(--sheet);
+      stroke: var(--rule-strong);
+      stroke-width: 1.5;
+    }
+    .swim-node:hover circle {
+      stroke: var(--accent);
+    }
+    .swim-node[data-active="true"] circle {
+      fill: var(--accent);
+      stroke: var(--accent);
+    }
+    .swim-node[data-active="true"] text {
+      fill: var(--sheet);
+    }
+
+    .step-list-btn {
+      width: 100%;
+      text-align: left;
+      padding: 9px 11px;
+      background: transparent;
+      border: 1px solid transparent;
+      border-left: 3px solid transparent;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .step-list-btn:hover {
+      background: var(--inset);
+      color: var(--ink);
+    }
+    .step-list-btn[aria-current="step"] {
+      background: var(--accent-soft);
+      border-color: var(--accent-rule);
+      border-left-color: var(--accent);
+      color: var(--ink);
+    }
+    .guard-callout {
+      padding: 8px 10px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-rule);
+      border-left: 3px solid var(--amber);
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      color: var(--ink);
+    }
+
+    /* =========================================================================
+       View 4: Storage & Architecture Audit
+       ========================================================================= */
+    .storage-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 560px;
+      user-select: none;
+    }
+    .matrix-cell-btn {
+      min-width: 44px;
+      padding: 4px 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--inset);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .matrix-cell-btn:hover { border-color: var(--accent); }
+    .matrix-cell-btn[data-status="violation"] {
+      background: var(--crimson-soft);
+      border-color: var(--crimson-rule);
+      color: var(--crimson);
+    }
+    .matrix-cell-btn[data-status="watch"] {
+      background: var(--amber-soft);
+      border-color: var(--amber-rule);
+      color: var(--amber);
+    }
+    .matrix-cell-btn[data-status="allowed"] {
+      background: var(--accent-soft);
+      border-color: var(--accent-rule);
+      color: var(--accent);
+    }
+    .matrix-cell-btn[aria-pressed="true"] {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .audit-rule-card {
+      background: var(--sheet);
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--rule-strong);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .audit-rule-card[data-eval="violation"] { border-left-color: var(--crimson); }
+    .audit-rule-card[data-eval="watch"] { border-left-color: var(--amber); }
+    .audit-rule-card[data-eval="pass"],
+    .audit-rule-card[data-eval="resolved"] { border-left-color: var(--green); }
+    .audit-rule-card[data-eval="allowed"] { border-left-color: var(--accent); }
+
+    /* Footer */
+    .manual-footer {
+      margin-top: 28px;
+      padding-top: 12px;
+      border-top: 1px solid var(--rule);
+      font-size: 11.5px;
+      color: var(--ink-faint);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* =========================================================================
+       Print / PDF Archive Support
+       ========================================================================= */
+    @media print {
+      :root {
+        color-scheme: light !important;
+        --paper-bg: #ffffff;
+        --sheet: #ffffff;
+        --inset: #f7f7f7;
+        --rule: #bbbbbb;
+        --rule-strong: #666666;
+        --ink: #111111;
+        --ink-muted: #444444;
+        --ink-faint: #666666;
+        --code-bg: #f7f7f7;
+      }
+      body {
+        padding: 0;
+        background: #ffffff;
+        color: #111111;
+        font-size: 11.5pt;
+      }
+      .no-print,
+      .utility-bar,
+      .primary-nav-bar,
+      .locator-bar,
+      .btn-copy,
+      .seg-group {
+        display: none !important;
+      }
+      .sticky-sheet { position: static; }
+      .table-wrapper {
+        max-block-size: none !important;
+        overflow: visible !important;
+      }
+      .sheet,
+      .diagram-frame,
+      .audit-rule-card,
+      details.paper-details {
+        break-inside: avoid;
+      }
+      [role="tabpanel"][hidden] {
+        display: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="masthead">
+      <div class="masthead-top">
+        <span class="kicker">__BADGE_TEXT__</span>
+        <div class="utility-bar no-print">
+          <button type="button" class="btn" id="btn-quick-search" title="跳转到接口与实现索引 (快捷键 /)">
+            <span>检索组件 / 接口 / 符号</span>
+            <kbd class="kbd">/</kbd>
+          </button>
+          <button type="button" class="btn" id="btn-print" title="打印或导出 PDF 归档">打印 / PDF</button>
+          <button type="button" class="btn" id="btn-theme" title="切换纸质浅色 / 炭黑深色">
+            <span class="theme-opt-dark">◑ 深色阅读<span class="sr-only">（当前浅色，点击切换深色）</span></span>
+            <span class="theme-opt-light">☀ 浅色纸面<span class="sr-only">（当前深色，点击切换浅色）</span></span>
+          </button>
+        </div>
+      </div>
+      <h1>__PAGE_TITLE__</h1>
+      <p class="masthead-sub">__PAGE_SUBTITLE__</p>
+      <div class="telemetry-strip" id="telemetry-strip"></div>
+    </header>
+
+    <div class="primary-nav-bar no-print">
+      <div role="tablist" aria-label="活架构参考手册视图" class="primary-tablist" id="primary-tablist">
+        <button type="button" role="tab" id="tab-overview" aria-selected="true" tabindex="0" data-tab="overview">1. 系统全貌</button>
+        <button type="button" role="tab" id="tab-locator" aria-selected="false" tabindex="-1" data-tab="locator">2. 接口与实现索引</button>
+        <button type="button" role="tab" id="tab-lifelines" aria-selected="false" tabindex="-1" data-tab="lifelines">3. 运行生命线</button>
+        <button type="button" role="tab" id="tab-storage-audit" aria-selected="false" tabindex="-1" data-tab="storage-audit">4. 存储与架构审计</button>
+      </div>
+      <span class="muted mono" style="font-size:11px; white-space:nowrap;" id="copy-live" role="status" aria-live="polite"></span>
+    </div>
+
+    <main class="tabpanels-host" id="tabpanels-host">
+      <!-- ===================================================================
+           TAB 1: 系统全貌 (Overview)
+           =================================================================== -->
+      <section id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="panel-inner grid-12">
+          <div class="col-7 stack">
+            <div class="diagram-frame">
+              <div class="diagram-toolbar">
+                <div>
+                  <div class="section-heading">系统运行时架构拓扑</div>
+                  <div class="muted" style="font-size:11.5px;">点击任意部件节点，在右侧查阅核心接口、源码文件与跨层依赖</div>
+                </div>
+                <div class="seg-group no-print" role="group" aria-label="拓扑视图模式">
+                  <button type="button" class="seg-btn" id="mode-contract" aria-pressed="true">契约拓扑（主干视图）</button>
+                  <button type="button" class="seg-btn" id="mode-ast" aria-pressed="false">实测依赖与审计边（AST）</button>
+                </div>
+              </div>
+              <div class="diagram-canvas">
+                <svg id="arch-diagram-svg" class="arch-svg" viewBox="0 0 740 520" role="img" aria-label="Praxis 系统架构拓扑图"></svg>
+              </div>
+              <div class="diagram-legend" id="diagram-legend"></div>
+            </div>
+
+            <div class="sheet stack-sm" id="selected-edges-panel"></div>
+          </div>
+
+          <div class="col-5">
+            <aside class="sheet sticky-sheet stack" id="organ-inspector" aria-label="选中部件参考卡"></aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           TAB 2: 接口与实现索引 (Locator)
+           =================================================================== -->
+      <section id="view-locator" role="tabpanel" aria-labelledby="tab-locator" hidden="until-found">
+        <div class="panel-inner">
+          <div class="locator-bar no-print">
+            <div class="locator-bar-inner">
+              <div class="search-row">
+                <label for="locator-search" class="sr-only">检索组件、接口、类、方法或文件路径</label>
+                <input
+                  type="search"
+                  id="locator-search"
+                  class="search-input"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="按功能、接口名、类名、方法名或文件路径检索…（按 / 聚焦，Esc 清空）"
+                />
+                <button type="button" class="btn" id="btn-locator-reset">重置</button>
+              </div>
+              <div class="row-between">
+                <div class="chip-row" id="locator-organ-chips" role="group" aria-label="按部件筛选"></div>
+                <div class="chip-row" id="locator-scope-chips" role="group" aria-label="按内容层级筛选">
+                  <button type="button" class="chip" data-scope="all" aria-pressed="true">全部层级</button>
+                  <button type="button" class="chip" data-scope="interfaces" aria-pressed="false">仅核心接口</button>
+                  <button type="button" class="chip" data-scope="files" aria-pressed="false">仅文件与公开符号</button>
+                </div>
+              </div>
+              <div class="row-between" style="padding-top:6px; border-top:1px solid var(--rule);">
+                <span class="muted mono" style="font-size:12px;" id="locator-status" role="status" aria-live="polite"></span>
+                <div class="row-inline">
+                  <button type="button" class="btn-quiet" id="btn-expand-all-files">展开全部文件</button>
+                  <button type="button" class="btn-quiet" id="btn-collapse-all-files">折叠全部文件</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="stack" id="locator-results"></div>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           TAB 3: 运行生命线 (Lifelines)
+           =================================================================== -->
+      <section id="view-lifelines" role="tabpanel" aria-labelledby="tab-lifelines" hidden="until-found">
+        <div class="panel-inner stack">
+          <div class="row-between">
+            <div class="chip-row" id="lifeline-pills" role="group" aria-label="选择运行生命线"></div>
+            <div class="seg-group no-print" role="group" aria-label="生命线阅读模式">
+              <button type="button" class="seg-btn" id="lifeline-mode-step" aria-pressed="true">步进精读</button>
+              <button type="button" class="seg-btn" id="lifeline-mode-table" aria-pressed="false">全链对照表（通读 / 打印）</button>
+            </div>
+          </div>
+
+          <div class="diagram-frame">
+            <div class="diagram-toolbar">
+              <div>
+                <div class="section-heading" id="flow-title"></div>
+                <div class="muted" style="font-size:12px;" id="flow-summary"></div>
+              </div>
+              <span class="badge" id="flow-meta-badge"></span>
+            </div>
+            <div class="diagram-canvas">
+              <svg id="swimlane-svg" class="swimlane-svg" viewBox="0 0 840 240" role="img" aria-label="生命线跨部件泳道轨迹"></svg>
+            </div>
+          </div>
+
+          <div id="lifeline-body"></div>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           TAB 4: 存储与架构审计 (Storage & Architecture Audit)
+           =================================================================== -->
+      <section id="view-storage-audit" role="tabpanel" aria-labelledby="tab-storage-audit" hidden="until-found">
+        <div class="panel-inner stack">
+          <!-- Part 4A: Storage -->
+          <div class="stack">
+            <div class="row-between">
+              <div>
+                <div class="section-kicker">Section 4A · Sovereign Storage</div>
+                <h2 style="margin:2px 0 0; font-size:16px; font-weight:600;">三层主权存储与数据流（L2 WAL → L1 黑板 → L3 真值）</h2>
+              </div>
+              <span class="badge badge-green">纯文本 + Git 唯一事实源</span>
+            </div>
+
+            <div class="diagram-frame">
+              <div class="diagram-canvas" style="padding:14px 12px;">
+                <svg id="storage-flow-svg" class="storage-svg" viewBox="0 0 860 250" role="img" aria-label="三层主权存储数据流示意图"></svg>
+              </div>
+            </div>
+
+            <div id="storage-table-host"></div>
+          </div>
+
+          <!-- Part 4B: Audit -->
+          <div class="stack" style="margin-top:8px; padding-top:18px; border-top:1.5px solid var(--rule-strong);">
+            <div class="row-between">
+              <div>
+                <div class="section-kicker">Section 4B · AST Boundary Audit</div>
+                <h2 style="margin:2px 0 0; font-size:16px; font-weight:600;">跨层依赖矩阵与架构红线审计</h2>
+              </div>
+              <div class="row-inline" id="audit-summary-strip"></div>
+            </div>
+
+            <div id="audit-matrix-host"></div>
+            <div id="matrix-cell-detail" class="sheet stack-sm" hidden></div>
+
+            <div class="stack-sm">
+              <div class="row-between">
+                <div class="section-heading">架构边界规则与演进建议</div>
+                <div class="chip-row no-print" id="audit-filter-chips" role="group" aria-label="按审计状态筛选规则"></div>
+              </div>
+              <div class="stack-sm" id="audit-rules-host"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="manual-footer">
+      <span>由 <code class="mono">praxis map --build</code> 扫描 <code class="mono">docs/architecture-map.yaml</code> 与源码确定性生成（100% 离线只读归档，零外链）</span>
+      <span>校验命令：<code class="mono">praxis map --check</code> · <code class="mono">pytest tests/test_archmap.py</code></span>
+    </footer>
+  </div>
+
+  <script id="praxis-arch-data" type="application/json">__DATA_JSON__</script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* =====================================================================
+         1. Parse Frozen Payload Defensively
+         ===================================================================== */
+      const rawJson = document.getElementById("praxis-arch-data").textContent;
+      const DATA = JSON.parse(rawJson);
+
+      const ORGANS = Array.isArray(DATA.organs) ? DATA.organs : [];
+      const ORGAN_BY_ID = Object.fromEntries(ORGANS.map((o) => [o.id, o]));
+      const TOPOLOGY_EDGES = Array.isArray(DATA.topology_edges) ? DATA.topology_edges : [];
+      const LIFELINES = Array.isArray(DATA.lifelines) ? DATA.lifelines : [];
+      const STORAGE_LAYERS = Array.isArray(DATA.storage_layers) ? DATA.storage_layers : [];
+      const AUDIT = DATA.audit || { status: "clean", rules: [], organ_matrix: {}, cross_edges: [] };
+      const AUDIT_RULES = Array.isArray(AUDIT.rules) ? AUDIT.rules : [];
+      const ORGAN_MATRIX = AUDIT.organ_matrix || {};
+      const CROSS_EDGES = Array.isArray(AUDIT.cross_edges) ? AUDIT.cross_edges : [];
+
+      const SVG_NS = document.querySelector("svg").namespaceURI;
+
+      // Index files for fast cross-linking
+      const FILE_TO_ORGAN = new Map();
+      const ALL_INTERFACES = [];
+      ORGANS.forEach((o) => {
+        (o.scanned_files || []).forEach((f) => FILE_TO_ORGAN.set(f.path, o.id));
+        (o.interfaces || []).forEach((iface) => {
+          ALL_INTERFACES.push({ ...iface, organ_id: o.id });
+        });
+      });
+
+      const TOTALS = computeTotals();
+      function computeTotals() {
+        if (DATA.totals && typeof DATA.totals === "object") {
+          return {
+            organs: DATA.totals.organs ?? ORGANS.length,
+            lifelines: DATA.totals.lifelines ?? LIFELINES.length,
+            python_files: DATA.totals.python_files ?? 0,
+            aux_files: DATA.totals.aux_files ?? 0,
+            total_lines: DATA.totals.total_lines ?? 0,
+            public_symbols: DATA.totals.public_symbols ?? 0,
+            interfaces: DATA.totals.interfaces ?? ALL_INTERFACES.length,
+            audit_forbidden_violations: DATA.totals.audit_forbidden_violations ?? 0,
+            audit_watch_edges: DATA.totals.audit_watch_edges ?? 0,
+          };
+        }
+        let py = 0, aux = 0, lines = 0, syms = 0;
+        ORGANS.forEach((o) => {
+          const st = o.stats || {};
+          py += st.python_files || 0;
+          aux += st.aux_files || 0;
+          lines += st.total_lines || 0;
+          syms += st.public_symbols || 0;
+        });
+        return {
+          organs: ORGANS.length,
+          lifelines: LIFELINES.length,
+          python_files: py,
+          aux_files: aux,
+          total_lines: lines,
+          public_symbols: syms,
+          interfaces: ALL_INTERFACES.length,
+          audit_forbidden_violations: AUDIT_RULES.filter((r) => r.eval_status === "violation").length,
+          audit_watch_edges: AUDIT_RULES.filter((r) => r.eval_status === "watch").length,
+        };
+      }
+
+      /* =====================================================================
+         2. Application State
+         ===================================================================== */
+      const STATE = {
+        activeTab: "overview",
+        diagramMode: "contract", // "contract" | "ast"
+        selectedOrganId: ORGANS[0] ? ORGANS[0].id : null,
+        inspectorTab: "overview", // "overview" | "files" | "deps"
+        locatorQuery: "",
+        locatorOrgan: "all",
+        locatorScope: "all", // "all" | "interfaces" | "files"
+        selectedFlowId: LIFELINES[0] ? LIFELINES[0].id : null,
+        currentStep: 0,
+        lifelineMode: "step", // "step" | "table"
+        selectedMatrixCell: null, // { source, target } | null
+        auditFilter: "all", // "all" | "violation" | "watch" | "pass"
+      };
+
+      /* =====================================================================
+         3. DOM & XSS-Safe Utility Helpers
+         ===================================================================== */
+      function el(tag, cls, text) {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function svgEl(tag, attrs, text) {
+        const node = document.createElementNS(SVG_NS, tag);
+        if (attrs) {
+          for (const [k, v] of Object.entries(attrs)) {
+            if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+          }
+        }
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function formatNum(n) {
+        return typeof n === "number" ? n.toLocaleString("en-US") : String(n || 0);
+      }
+
+      function truncate(str, maxLen) {
+        const s = String(str || "");
+        return s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
+      }
+
+      function appendHighlighted(parent, text, query) {
+        const str = String(text || "");
+        const q = (query || "").trim();
+        if (!q) {
+          parent.appendChild(document.createTextNode(str));
+          return;
+        }
+        const lower = str.toLowerCase();
+        const qLower = q.toLowerCase();
+        let pos = 0;
+        let idx = lower.indexOf(qLower, pos);
+        if (idx === -1) {
+          parent.appendChild(document.createTextNode(str));
+          return;
+        }
+        while (idx !== -1) {
+          if (idx > pos) {
+            parent.appendChild(document.createTextNode(str.slice(pos, idx)));
+          }
+          parent.appendChild(el("mark", "", str.slice(idx, idx + q.length)));
+          pos = idx + q.length;
+          idx = lower.indexOf(qLower, pos);
+        }
+        if (pos < str.length) {
+          parent.appendChild(document.createTextNode(str.slice(pos)));
+        }
+      }
+
+      function copyToClipboard(text, btn) {
+        const value = String(text || "");
+        const done = () => {
+          const live = document.getElementById("copy-live");
+          if (live) live.textContent = `已复制：${value}`;
+          if (btn) {
+            const prev = btn.dataset.origLabel || btn.textContent;
+            btn.dataset.origLabel = prev;
+            btn.dataset.copied = "true";
+            btn.textContent = "已复制";
+            clearTimeout(btn._copyTimer);
+            btn._copyTimer = setTimeout(() => {
+              btn.dataset.copied = "false";
+              btn.textContent = prev;
+            }, 1400);
+          }
+        };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(value).then(done).catch(() => fallbackCopy(value, done));
+        } else {
+          fallbackCopy(value, done);
+        }
+      }
+
+      function fallbackCopy(value, onDone) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = value;
+          ta.setAttribute("readonly", "");
+          ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          onDone();
+        } catch {}
+      }
+
+      function makeCopyButton(copyText, label) {
+        const btn = el("button", "btn-copy no-print", label || "复制路径");
+        btn.type = "button";
+        btn.title = `复制 ${copyText}`;
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          copyToClipboard(copyText, btn);
+        });
+        return btn;
+      }
+
+      function interfaceKindMeta(kind) {
+        const map = {
+          contract: { label: "契约 contract", cls: "badge-accent" },
+          entrypoint: { label: "入口 entrypoint", cls: "badge-accent" },
+          pipeline: { label: "管道 pipeline", cls: "" },
+          guard: { label: "守卫 guard", cls: "badge-amber" },
+          storage: { label: "存储 storage", cls: "badge-green" },
+        };
+        return map[kind] || { label: kind || "interface", cls: "" };
+      }
+
+      function auditStatusMeta(evalStatus) {
+        const map = {
+          violation: { label: "VIOLATION · 违规", short: "违规", cls: "badge-crimson" },
+          watch: { label: "WATCH · 需关注", short: "观察", cls: "badge-amber" },
+          pass: { label: "PASS · 红线通过", short: "通过", cls: "badge-green" },
+          resolved: { label: "RESOLVED · 已消除", short: "已消除", cls: "badge-green" },
+          allowed: { label: "ALLOWED · 允许", short: "允许", cls: "badge-accent" },
+        };
+        return map[evalStatus] || { label: String(evalStatus || "INFO").toUpperCase(), short: String(evalStatus || ""), cls: "" };
+      }
+
+      function findAuditRule(sourceId, targetId) {
+        return AUDIT_RULES.find((r) => r.source === sourceId && r.target === targetId) || null;
+      }
+
+      /* Safe XSS-free syntax highlighting for C-level pseudocode */
+      const PSEUDO_KW = new Set([
+        "fn", "if", "else", "for", "while", "return", "in", "and", "or", "not",
+        "loop_forever", "on_cancel", "every_turn", "on_idle_30m_or_cross_day",
+        "on_distill", "on_event", "match", "case", "try", "catch", "assert",
+      ]);
+
+      function renderPseudocode(codeText) {
+        const pre = el("pre", "code-block");
+        const lines = String(codeText || "").replace(/\r\n/g, "\n").split("\n");
+        lines.forEach((line, idx) => {
+          const commentIdx = line.indexOf("//");
+          const codePart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+          const commentPart = commentIdx >= 0 ? line.slice(commentIdx) : "";
+
+          // Tokenize codePart into strings, identifiers/calls, and punctuation
+          const tokenRe = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z_][A-Za-z0-9_]*)/g;
+          let last = 0;
+          let m;
+          while ((m = tokenRe.exec(codePart)) !== null) {
+            if (m.index > last) {
+              pre.appendChild(document.createTextNode(codePart.slice(last, m.index)));
+            }
+            const tok = m[0];
+            if (tok.startsWith('"') || tok.startsWith("'")) {
+              pre.appendChild(el("span", "tok-str", tok));
+            } else if (PSEUDO_KW.has(tok)) {
+              pre.appendChild(el("span", "tok-kw", tok));
+            } else if (codePart[m.index + tok.length] === "(") {
+              pre.appendChild(el("span", "tok-fn", tok));
+            } else {
+              pre.appendChild(document.createTextNode(tok));
+            }
+            last = m.index + tok.length;
+          }
+          if (last < codePart.length) {
+            pre.appendChild(document.createTextNode(codePart.slice(last)));
+          }
+          if (commentPart) {
+            pre.appendChild(el("span", "tok-cm", commentPart));
+          }
+          if (idx < lines.length - 1) {
+            pre.appendChild(document.createTextNode("\n"));
+          }
+        });
+        return pre;
+      }
+
+      /* =====================================================================
+         4. Two-State Dark Mode Toggle (Follows dark-mode-toggle Guide)
+         ===================================================================== */
+      const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+      function osPrefersDark() {
+        return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      }
+      function currentRenderedScheme() {
+        const content = colorSchemeMeta ? colorSchemeMeta.content : "light dark";
+        if (content === "dark" || content === "light") return content;
+        return osPrefersDark() ? "dark" : "light";
+      }
+      document.getElementById("btn-theme").addEventListener("click", () => {
+        const target = currentRenderedScheme() === "dark" ? "light" : "dark";
+        const osScheme = osPrefersDark() ? "dark" : "light";
+        if (target === osScheme) {
+          try { localStorage.removeItem("color-scheme"); } catch {}
+          if (colorSchemeMeta) colorSchemeMeta.content = "light dark";
+        } else {
+          try { localStorage.setItem("color-scheme", target); } catch {}
+          if (colorSchemeMeta) colorSchemeMeta.content = target;
+        }
+      });
+      window.addEventListener("storage", (e) => {
+        if (e.key === "color-scheme" && colorSchemeMeta) {
+          const val = e.newValue;
+          colorSchemeMeta.content = (val === "light" || val === "dark") ? val : "light dark";
+        }
+      });
+
+      /* =====================================================================
+         5. Primary Tabs + hidden="until-found" + beforematch
+         ===================================================================== */
+      const TAB_ORDER = ["overview", "locator", "lifelines", "storage-audit"];
+      const primaryTablist = document.getElementById("primary-tablist");
+      const primaryTabs = Array.from(primaryTablist.querySelectorAll('[role="tab"]'));
+      const primaryPanels = Object.fromEntries(
+        TAB_ORDER.map((id) => [id, document.getElementById("view-" + id)])
+      );
+
+      function activateTab(tabId, options) {
+        const opts = options || {};
+        if (!primaryPanels[tabId]) return;
+        STATE.activeTab = tabId;
+        primaryTabs.forEach((tab) => {
+          const isSelected = tab.dataset.tab === tabId;
+          tab.setAttribute("aria-selected", isSelected ? "true" : "false");
+          tab.tabIndex = isSelected ? 0 : -1;
+          if (isSelected) {
+            if (opts.focusTab) tab.focus();
+            try {
+              tab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+            } catch {
+              tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+            }
+          }
+        });
+        TAB_ORDER.forEach((id) => {
+          const panel = primaryPanels[id];
+          if (!panel) return;
+          if (id === tabId) {
+            panel.removeAttribute("hidden");
+          } else {
+            panel.setAttribute("hidden", "until-found");
+          }
+        });
+      }
+
+      primaryTabs.forEach((tab) => {
+        tab.addEventListener("click", () => activateTab(tab.dataset.tab));
+      });
+
+      primaryTablist.addEventListener("keydown", (e) => {
+        const idx = primaryTabs.indexOf(document.activeElement);
+        if (idx === -1) return;
+        let nextIdx = null;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % primaryTabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + primaryTabs.length) % primaryTabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = primaryTabs.length - 1;
+        if (nextIdx !== null) {
+          e.preventDefault();
+          activateTab(primaryTabs[nextIdx].dataset.tab, { focusTab: true });
+        }
+      });
+
+      // Native Ctrl+F ("Find in page") sync for hidden="until-found" panels
+      TAB_ORDER.forEach((id) => {
+        const panel = primaryPanels[id];
+        if (!panel) return;
+        panel.addEventListener("beforematch", () => {
+          activateTab(id);
+        });
+      });
+
+      // Header utility controls
+      document.getElementById("btn-quick-search").addEventListener("click", () => {
+        activateTab("locator");
+        const input = document.getElementById("locator-search");
+        if (input) { input.focus(); input.select(); }
+      });
+      document.getElementById("btn-print").addEventListener("click", () => window.print());
+
+      // Global shortcuts: `/` focuses Locator search; `ArrowLeft/Right` steps Lifeline
+      document.addEventListener("keydown", (e) => {
+        const tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
+        const isTyping = tag === "input" || tag === "textarea" || tag === "select";
+
+        if (e.key === "/" && !isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          activateTab("locator");
+          const input = document.getElementById("locator-search");
+          if (input) { input.focus(); input.select(); }
+          return;
+        }
+        if (
+          STATE.activeTab === "lifelines" &&
+          STATE.lifelineMode === "step" &&
+          !isTyping &&
+          !(document.activeElement && document.activeElement.closest('[role="tablist"]'))
+        ) {
+          const flow = getSelectedFlow();
+          if (!flow || !flow.steps.length) return;
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            STATE.currentStep = (STATE.currentStep + 1) % flow.steps.length;
+            renderLifelineView();
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            STATE.currentStep = (STATE.currentStep - 1 + flow.steps.length) % flow.steps.length;
+            renderLifelineView();
+          }
+        }
+      });
+
+      /* =====================================================================
+         6. Cross-View Jump Helper: Locate Exact File / Symbol in Tab 2
+         ===================================================================== */
+      function locateInIndex(filePath, symbolName) {
+        STATE.locatorQuery = "";
+        STATE.locatorOrgan = "all";
+        STATE.locatorScope = "all";
+        const searchEl = document.getElementById("locator-search");
+        if (searchEl) searchEl.value = "";
+        syncLocatorChips();
+        activateTab("locator");
+        renderLocator();
+
+        const targetCard = document.querySelector(
+          `details.file-card[data-file-path="${CSS.escape(filePath)}"]`
+        );
+        if (!targetCard) return;
+
+        targetCard.open = true;
+        targetCard.dataset.locateFlash = "true";
+        let scrollTarget = targetCard;
+
+        if (symbolName) {
+          const baseName = String(symbolName).split(".")[0];
+          const symNode = targetCard.querySelector(
+            `.symbol-item[data-symbol-name="${CSS.escape(symbolName)}"]`
+          ) || targetCard.querySelector(
+            `.symbol-item[data-symbol-name="${CSS.escape(baseName)}"]`
+          );
+          if (symNode) {
+            symNode.dataset.locateFlash = "true";
+            scrollTarget = symNode;
+            setTimeout(() => { symNode.dataset.locateFlash = "false"; }, 2600);
+          }
+        }
+        scrollTarget.scrollIntoView({ behavior: "smooth", block: "center" });
+        setTimeout(() => { targetCard.dataset.locateFlash = "false"; }, 2600);
+      }
+
+      /* =====================================================================
+         7. Header Telemetry Strip
+         ===================================================================== */
+      function renderTelemetry() {
+        const strip = document.getElementById("telemetry-strip");
+        strip.replaceChildren();
+
+        const items = [
+          { val: formatNum(TOTALS.organs), lbl: "核心部件" },
+          { val: formatNum(TOTALS.lifelines), lbl: "运行生命线" },
+          {
+            val: formatNum(TOTALS.python_files + TOTALS.aux_files),
+            lbl: TOTALS.aux_files > 0 ? `源码文件 (${TOTALS.python_files} py + ${TOTALS.aux_files} aux)` : "Python 文件",
+          },
+          { val: formatNum(TOTALS.total_lines), lbl: "代码行" },
+          { val: formatNum(TOTALS.public_symbols), lbl: "公开符号" },
+          { val: formatNum(TOTALS.interfaces), lbl: "核心接口" },
+        ];
+
+        items.forEach((item, idx) => {
+          if (idx > 0) strip.appendChild(el("span", "telemetry-sep", "·"));
+          const span = el("span", "telemetry-item");
+          span.append(el("strong", "", item.val), document.createTextNode(item.lbl));
+          strip.appendChild(span);
+        });
+
+        strip.appendChild(el("span", "telemetry-sep", "·"));
+        const auditBtn = el("button", "badge");
+        auditBtn.type = "button";
+        if (TOTALS.audit_forbidden_violations > 0 || AUDIT.status === "violation") {
+          auditBtn.classList.add("badge-crimson");
+          auditBtn.textContent = `审计：${TOTALS.audit_forbidden_violations} 项红线违规`;
+        } else if (TOTALS.audit_watch_edges > 0 || AUDIT.status === "clean_with_watch") {
+          auditBtn.classList.add("badge-amber");
+          auditBtn.textContent = `审计：红线 0 违规 · ${TOTALS.audit_watch_edges} 项观察边`;
+        } else {
+          auditBtn.classList.add("badge-green");
+          auditBtn.textContent = "审计：红线 0 违规";
+        }
+        auditBtn.title = "查看第 4 页：存储与架构审计";
+        auditBtn.addEventListener("click", () => activateTab("storage-audit"));
+        strip.appendChild(auditBtn);
+      }
+
+      /* =====================================================================
+         8. TAB 1: Config-Driven SVG Architecture Diagram + Reference Sheet
+         ===================================================================== */
+      function buildAstEdges() {
+        const edges = [];
+        for (const [src, targets] of Object.entries(ORGAN_MATRIX)) {
+          if (!targets || typeof targets !== "object") continue;
+          for (const [tgt, count] of Object.entries(targets)) {
+            if (!count || count <= 0 || src === tgt) continue;
+            const rule = findAuditRule(src, tgt);
+            const evalStatus = rule ? rule.eval_status : "allowed";
+            edges.push({
+              source: src,
+              target: tgt,
+              count,
+              direction: "forward",
+              kind: evalStatus,
+              label: `${count} 个跨部件引用${rule && evalStatus === "watch" ? "（观察边）" : ""}${rule && evalStatus === "violation" ? "（违规）" : ""}`,
+              rule,
+            });
+          }
+        }
+        return edges;
+      }
+
+      function renderArchitectureDiagram() {
+        const svg = document.getElementById("arch-diagram-svg");
+        svg.replaceChildren();
+
+        if (!ORGANS.length) {
+          svg.setAttribute("viewBox", "0 0 740 120");
+          svg.appendChild(svgEl("text", { x: 370, y: 64, "text-anchor": "middle", fill: "var(--ink-muted)", "font-size": 13 }, "暂无架构部件数据"));
+          return;
+        }
+
+        // Group organs strictly by layer (config-driven, zero hardcoded organ IDs)
+        const layerMap = new Map();
+        ORGANS.forEach((o) => {
+          const layerNum = typeof o.layer === "number" ? o.layer : o.number;
+          if (!layerMap.has(layerNum)) layerMap.set(layerNum, []);
+          layerMap.get(layerNum).push(o);
+        });
+        const sortedLayers = Array.from(layerMap.keys()).sort((a, b) => a - b);
+
+        const W = 740;
+        const MAIN_X = 84;
+        const MAIN_W = W - MAIN_X * 2; // 572px inner column; leaves clean 84px side rails for skip-layer buses
+        const BOX_H = 88;
+        const ROW_GAP = 58;
+        const TOP_PAD = 24;
+        const BOT_PAD = 26;
+
+        const posById = {};
+        sortedLayers.forEach((layerKey, rowIdx) => {
+          const rowOrgans = layerMap.get(layerKey);
+          const count = rowOrgans.length;
+          const colGap = count === 2 ? 26 : 16;
+          const boxW = (MAIN_W - colGap * (count - 1)) / count;
+          const y = TOP_PAD + rowIdx * (BOX_H + ROW_GAP);
+
+          rowOrgans.forEach((o, colIdx) => {
+            const x = MAIN_X + colIdx * (boxW + colGap);
+            posById[o.id] = {
+              organ: o,
+              rowIdx,
+              colIdx,
+              rowCount: count,
+              x,
+              y,
+              w: boxW,
+              h: BOX_H,
+              cx: x + boxW / 2,
+              cy: y + BOX_H / 2,
+            };
+          });
+        });
+
+        const totalH = TOP_PAD + sortedLayers.length * BOX_H + Math.max(0, sortedLayers.length - 1) * ROW_GAP + BOT_PAD;
+        svg.setAttribute("viewBox", `0 0 ${W} ${totalH}`);
+
+        // Defs: crisp hairline arrowheads in semantic paper colors
+        const defs = svgEl("defs");
+        const markerColors = {
+          muted: "var(--rule-strong)",
+          accent: "var(--accent)",
+          amber: "var(--amber)",
+          green: "var(--green)",
+          crimson: "var(--crimson)",
+        };
+        for (const [key, color] of Object.entries(markerColors)) {
+          const mEnd = svgEl("marker", {
+            id: `arrow-end-${key}`,
+            viewBox: "0 0 10 10",
+            refX: "8.5",
+            refY: "5",
+            markerWidth: "6.5",
+            markerHeight: "6.5",
+            orient: "auto",
+          });
+          mEnd.appendChild(svgEl("path", { d: "M 1 1.8 L 8.8 5 L 1 8.2 z", fill: color }));
+          defs.appendChild(mEnd);
+
+          const mStart = svgEl("marker", {
+            id: `arrow-start-${key}`,
+            viewBox: "0 0 10 10",
+            refX: "1.5",
+            refY: "5",
+            markerWidth: "6.5",
+            markerHeight: "6.5",
+            orient: "auto",
+          });
+          mStart.appendChild(svgEl("path", { d: "M 9 1.8 L 1.2 5 L 9 8.2 z", fill: color }));
+          defs.appendChild(mStart);
+        }
+        svg.appendChild(defs);
+
+        // Subtle layer row dividers & left margin layer numbers
+        const bgLayer = svgEl("g", { class: "svg-layer-guides" });
+        sortedLayers.forEach((layerKey, rowIdx) => {
+          const y = TOP_PAD + rowIdx * (BOX_H + ROW_GAP);
+          bgLayer.appendChild(svgEl("text", {
+            x: 10,
+            y: y + 14,
+            fill: "var(--ink-faint)",
+            "font-family": "var(--font-mono)",
+            "font-size": "9.5",
+            "letter-spacing": "0.04em",
+          }, `L${layerKey}`));
+        });
+        svg.appendChild(bgLayer);
+
+        // Gather active edges based on mode
+        const rawEdges = STATE.diagramMode === "contract" ? TOPOLOGY_EDGES : buildAstEdges();
+        const validEdges = rawEdges.filter((e) => posById[e.source] && posById[e.target]);
+
+        const selId = STATE.selectedOrganId;
+        const connectedIds = new Set();
+        if (selId) connectedIds.add(selId);
+        validEdges.forEach((e) => {
+          if (e.source === selId) connectedIds.add(e.target);
+          if (e.target === selId) connectedIds.add(e.source);
+        });
+
+        // Pre-count face slots for adjacent-row edges to fan anchors evenly
+        const faceSlots = new Map(); // key: `${organId}:${face}` -> array of edge indices
+        function registerSlot(organId, face, edgeIdx) {
+          const k = `${organId}:${face}`;
+          if (!faceSlots.has(k)) faceSlots.set(k, []);
+          faceSlots.get(k).push(edgeIdx);
+        }
+
+        const skipLeft = [];
+        const skipRight = [];
+        const horizPairs = new Map();
+
+        validEdges.forEach((e, idx) => {
+          const a = posById[e.source];
+          const b = posById[e.target];
+          const dRow = b.rowIdx - a.rowIdx;
+          if (dRow === 0) {
+            const pairKey = [e.source, e.target].sort().join("|");
+            if (!horizPairs.has(pairKey)) horizPairs.set(pairKey, []);
+            horizPairs.get(pairKey).push(idx);
+          } else if (Math.abs(dRow) === 1) {
+            if (dRow > 0) {
+              registerSlot(e.source, "bottom", idx);
+              registerSlot(e.target, "top", idx);
+            } else {
+              registerSlot(e.source, "top", idx);
+              registerSlot(e.target, "bottom", idx);
+            }
+          } else {
+            // Skip-layer edge: respect outer column side first so rails NEVER cross sibling boxes
+            let preferRight;
+            if (a.rowCount > 1 && a.colIdx === 0) preferRight = false;
+            else if (a.rowCount > 1 && a.colIdx === a.rowCount - 1) preferRight = true;
+            else if (b.rowCount > 1 && b.colIdx === 0) preferRight = false;
+            else if (b.rowCount > 1 && b.colIdx === b.rowCount - 1) preferRight = true;
+            else preferRight = (e.kind === "governance") || (e.kind === "watch") || (e.kind === "violation");
+            if (preferRight) skipRight.push(idx);
+            else skipLeft.push(idx);
+          }
+        });
+
+        function faceAnchorX(box, face, edgeIdx) {
+          const slots = faceSlots.get(`${box.organ.id}:${face}`) || [edgeIdx];
+          const pos = slots.indexOf(edgeIdx);
+          const count = slots.length;
+          if (count === 1) return box.cx;
+          const pad = Math.min(48, box.w * 0.22);
+          const span = Math.max(20, box.w - pad * 2);
+          return box.x + pad + (span * pos) / (count - 1);
+        }
+
+        function edgeColorKey(e, isRelated) {
+          if (STATE.diagramMode === "ast") {
+            if (e.kind === "violation") return "crimson";
+            if (e.kind === "watch") return "amber";
+            return isRelated ? "accent" : "muted";
+          }
+          if (e.kind === "governance") return "amber";
+          if (e.kind === "data") return isRelated ? "green" : "muted";
+          return isRelated ? "accent" : "muted";
+        }
+
+        // Draw edges layer first (under organ boxes for crisp joins), badges after
+        const edgesLayer = svgEl("g", { class: "svg-edges" });
+        const badgesLayer = svgEl("g", { class: "svg-edge-badges" });
+
+        validEdges.forEach((e, idx) => {
+          const a = posById[e.source];
+          const b = posById[e.target];
+          const isRelated = !selId || e.source === selId || e.target === selId;
+          const colorKey = edgeColorKey(e, isRelated);
+          const strokeColor = markerColors[colorKey];
+          const strokeWidth = isRelated ? 1.6 : 1.15;
+          const isDashed = (STATE.diagramMode === "contract" && e.kind === "governance") ||
+            (STATE.diagramMode === "ast" && e.kind === "watch");
+
+          const dRow = b.rowIdx - a.rowIdx;
+          let pathD = "";
+          let labelX = 0;
+          let labelY = 0;
+
+          if (dRow === 0) {
+            // Same row horizontal edge
+            const pairKey = [e.source, e.target].sort().join("|");
+            const group = horizPairs.get(pairKey) || [idx];
+            const slotIdx = group.indexOf(idx);
+            const yOffset = group.length > 1 ? (slotIdx === 0 ? -12 : 12) : 0;
+            const leftToRight = a.cx < b.cx;
+            const x1 = leftToRight ? a.x + a.w + 2 : a.x - 2;
+            const x2 = leftToRight ? b.x - 2 : b.x + b.w + 2;
+            const y = a.cy + yOffset;
+            pathD = `M ${x1} ${y} L ${x2} ${y}`;
+            labelX = (x1 + x2) / 2;
+            labelY = y - 10;
+          } else if (Math.abs(dRow) === 1) {
+            // Adjacent row edge
+            const goingDown = dRow > 0;
+            const x1 = faceAnchorX(a, goingDown ? "bottom" : "top", idx);
+            const y1 = goingDown ? a.y + a.h + 2 : a.y - 2;
+            const x2 = faceAnchorX(b, goingDown ? "top" : "bottom", idx);
+            const y2 = goingDown ? b.y - 2 : b.y + b.h + 2;
+            const midY = (y1 + y2) / 2;
+            pathD = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+            labelX = (x1 + x2) / 2;
+            labelY = midY;
+          } else {
+            // Skip-layer edge routed cleanly through outer left/right bus rail
+            const isRight = skipRight.includes(idx);
+            const railList = isRight ? skipRight : skipLeft;
+            const slot = railList.indexOf(idx);
+            const railX = isRight ? (W - 22 - slot * 15) : (32 + slot * 15);
+            const y1 = a.cy + (slot % 2 === 0 ? -8 : 8);
+            const y2 = b.cy + (slot % 2 === 0 ? -8 : 8);
+            const x1 = isRight ? a.x + a.w + 2 : a.x - 2;
+            const x2 = isRight ? b.x + b.w + 2 : b.x - 2;
+            const dirY = y2 > y1 ? 1 : -1;
+            const r = 10;
+            const turnIn1 = isRight ? railX - r : railX + r;
+            const turnIn2 = isRight ? railX - r : railX + r;
+            pathD = `M ${x1} ${y1} L ${turnIn1} ${y1} Q ${railX} ${y1} ${railX} ${y1 + dirY * r} ` +
+                    `L ${railX} ${y2 - dirY * r} Q ${railX} ${y2} ${turnIn2} ${y2} L ${x2} ${y2}`;
+            labelX = railX;
+            labelY = (y1 + y2) / 2;
+          }
+
+          const g = svgEl("g", {
+            class: "svg-edge-group",
+            "data-dimmed": isRelated ? "false" : "true",
+          });
+          g.appendChild(svgEl("title", {}, `${ORGAN_BY_ID[e.source].short_name} → ${ORGAN_BY_ID[e.target].short_name}：${e.label || ""}`));
+
+          const pathAttrs = {
+            d: pathD,
+            fill: "none",
+            stroke: strokeColor,
+            "stroke-width": strokeWidth,
+            "marker-end": `url(#arrow-end-${colorKey})`,
+          };
+          if (e.direction === "bidirectional") {
+            pathAttrs["marker-start"] = `url(#arrow-start-${colorKey})`;
+          }
+          if (isDashed) {
+            pathAttrs["stroke-dasharray"] = "4 3";
+          }
+          g.appendChild(svgEl("path", pathAttrs));
+          edgesLayer.appendChild(g);
+
+          // Render crisp compact badge on edges
+          const badgeGroup = svgEl("g", {
+            class: "svg-edge-group",
+            "data-dimmed": isRelated ? "false" : "true",
+          });
+
+          let badgeText = "";
+          if (STATE.diagramMode === "ast") {
+            badgeText = String(e.count) + (e.kind === "violation" ? " ✕" : e.kind === "watch" ? " !" : "");
+          } else if (Math.abs(dRow) <= 1 && isRelated) {
+            badgeText = truncate(e.label, 14);
+          }
+
+          if (badgeText) {
+            const estW = Math.max(24, badgeText.length * 8.2 + 12);
+            const h = 18;
+            const bgFill =
+              STATE.diagramMode === "ast" && e.kind === "violation" ? "var(--crimson-soft)" :
+              STATE.diagramMode === "ast" && e.kind === "watch" ? "var(--amber-soft)" :
+              "var(--sheet)";
+            badgeGroup.appendChild(svgEl("rect", {
+              x: labelX - estW / 2,
+              y: labelY - h / 2,
+              width: estW,
+              height: h,
+              rx: 3,
+              fill: bgFill,
+              stroke: strokeColor,
+              "stroke-width": 1,
+            }));
+            badgeGroup.appendChild(svgEl("text", {
+              x: labelX,
+              y: labelY + 3.5,
+              "text-anchor": "middle",
+              fill: colorKey === "muted" ? "var(--ink-muted)" : strokeColor,
+              "font-family": STATE.diagramMode === "ast" ? "var(--font-mono)" : "var(--font-sans)",
+              "font-size": STATE.diagramMode === "ast" ? "10.5" : "10",
+              "font-weight": STATE.diagramMode === "ast" ? "600" : "500",
+            }, badgeText));
+            badgesLayer.appendChild(badgeGroup);
+          }
+        });
+
+        svg.appendChild(edgesLayer);
+
+        // Draw organ boxes
+        const nodesLayer = svgEl("g", { class: "svg-organs" });
+        ORGANS.forEach((o) => {
+          const p = posById[o.id];
+          if (!p) return;
+          const isSelected = o.id === selId;
+          const isDimmed = Boolean(selId && !connectedIds.has(o.id));
+          const stats = o.stats || {};
+          const ifaceCount = (o.interfaces || []).length;
+
+          const g = svgEl("g", {
+            class: "svg-organ",
+            tabindex: "0",
+            role: "button",
+            "aria-label": `部件 #${o.number} ${o.short_name}：${o.subtitle}`,
+            "aria-pressed": isSelected ? "true" : "false",
+            "data-organ-id": o.id,
+            "data-selected": isSelected ? "true" : "false",
+            "data-foundation": o.is_foundation ? "true" : "false",
+            "data-dimmed": isDimmed ? "true" : "false",
+          });
+
+          g.appendChild(svgEl("rect", {
+            class: "organ-box",
+            x: p.x,
+            y: p.y,
+            width: p.w,
+            height: p.h,
+            rx: 5,
+          }));
+
+          // Number badge
+          const badgeFill = o.is_foundation ? "var(--amber)" : "var(--accent)";
+          g.appendChild(svgEl("rect", {
+            x: p.x + 12,
+            y: p.y + 12,
+            width: 24,
+            height: 22,
+            rx: 3,
+            fill: badgeFill,
+          }));
+          g.appendChild(svgEl("text", {
+            x: p.x + 24,
+            y: p.y + 27,
+            "text-anchor": "middle",
+            fill: "#ffffff",
+            "font-family": "var(--font-mono)",
+            "font-size": "11.5",
+            "font-weight": "600",
+          }, `#${o.number}`));
+
+          // Organ short_name
+          const maxTitleChars = p.w > 340 ? 28 : 14;
+          g.appendChild(svgEl("text", {
+            x: p.x + 44,
+            y: p.y + 27,
+            fill: "var(--ink)",
+            "font-size": "13.5",
+            "font-weight": "600",
+          }, truncate(o.short_name, maxTitleChars)));
+
+          // Top-right interface count / foundation pill
+          const pillLabel = o.is_foundation ? `底座 · ${ifaceCount} 接口` : `${ifaceCount} 核心接口`;
+          const pillW = Math.max(58, pillLabel.length * 7.5 + 14);
+          g.appendChild(svgEl("rect", {
+            x: p.x + p.w - pillW - 10,
+            y: p.y + 12,
+            width: pillW,
+            height: 20,
+            rx: 3,
+            fill: "var(--inset)",
+            stroke: "var(--rule)",
+            "stroke-width": 1,
+          }));
+          g.appendChild(svgEl("text", {
+            x: p.x + p.w - pillW / 2 - 10,
+            y: p.y + 25.5,
+            "text-anchor": "middle",
+            fill: "var(--ink-muted)",
+            "font-family": "var(--font-mono)",
+            "font-size": "10",
+          }, pillLabel));
+
+          // Subtitle
+          const maxSubChars = p.w > 340 ? 48 : 26;
+          g.appendChild(svgEl("text", {
+            x: p.x + 12,
+            y: p.y + 52,
+            fill: "var(--ink-muted)",
+            "font-size": "11",
+          }, truncate(o.subtitle, maxSubChars)));
+
+          // Hairline rule inside box
+          g.appendChild(svgEl("line", {
+            x1: p.x + 12,
+            y1: p.y + 62,
+            x2: p.x + p.w - 12,
+            y2: p.y + 62,
+            stroke: "var(--rule)",
+            "stroke-width": 1,
+          }));
+
+          // Micro stats
+          const fileCountText = (stats.aux_files || 0) > 0
+            ? `${stats.python_files || 0} py + ${stats.aux_files} aux`
+            : `${stats.python_files || 0} py`;
+          const statStr = `${fileCountText} · ${formatNum(stats.total_lines || 0)} LOC · ${formatNum(stats.public_symbols || 0)} 符号`;
+          g.appendChild(svgEl("text", {
+            x: p.x + 12,
+            y: p.y + 78,
+            fill: "var(--ink-faint)",
+            "font-family": "var(--font-mono)",
+            "font-size": "10.5",
+          }, truncate(statStr, p.w > 340 ? 54 : 32)));
+
+          const selectThis = () => {
+            STATE.selectedOrganId = o.id;
+            renderArchitectureDiagram();
+            renderSelectedEdgesPanel();
+            renderOrganInspector();
+          };
+          g.addEventListener("click", selectThis);
+          g.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              selectThis();
+            }
+          });
+
+          nodesLayer.appendChild(g);
+        });
+
+        svg.appendChild(nodesLayer);
+        svg.appendChild(badgesLayer);
+
+        // Update legend bar
+        const legend = document.getElementById("diagram-legend");
+        legend.replaceChildren();
+        const leftLeg = el("div", "row-inline");
+        if (STATE.diagramMode === "contract") {
+          const defsLeg = [
+            { color: "var(--accent)", dash: false, text: "主干调用契约" },
+            { color: "var(--green)", dash: false, text: "数据读写流" },
+            { color: "var(--amber)", dash: true, text: "治理 / 底座横切" },
+          ];
+          defsLeg.forEach((item) => {
+            const sp = el("span");
+            const sw = el("span", "legend-swatch");
+            sw.style.borderTop = `2px ${item.dash ? "dashed" : "solid"} ${item.color}`;
+            sp.append(sw, document.createTextNode(item.text));
+            leftLeg.appendChild(sp);
+          });
+        } else {
+          const defsLeg = [
+            { color: "var(--accent)", dash: false, text: "合法 AST 依赖" },
+            { color: "var(--amber)", dash: true, text: "观察边 (WATCH)" },
+            { color: "var(--crimson)", dash: false, text: "红线违规 (VIOLATION)" },
+          ];
+          defsLeg.forEach((item) => {
+            const sp = el("span");
+            const sw = el("span", "legend-swatch");
+            sw.style.borderTop = `2px ${item.dash ? "dashed" : "solid"} ${item.color}`;
+            sp.append(sw, document.createTextNode(item.text));
+            leftLeg.appendChild(sp);
+          });
+        }
+        legend.append(
+          leftLeg,
+          el("span", "mono", "虚线框 = 横切红线与共享底座")
+        );
+      }
+
+      function renderSelectedEdgesPanel() {
+        const panel = document.getElementById("selected-edges-panel");
+        panel.replaceChildren();
+        const o = ORGAN_BY_ID[STATE.selectedOrganId];
+        if (!o) return;
+
+        const isAst = STATE.diagramMode === "ast";
+        const allEdges = isAst ? buildAstEdges() : TOPOLOGY_EDGES;
+        const outgoing = allEdges.filter((e) => e.source === o.id || (e.direction === "bidirectional" && e.target === o.id));
+        const incoming = allEdges.filter((e) => e.target === o.id || (e.direction === "bidirectional" && e.source === o.id));
+
+        const head = el("div", "row-between");
+        head.append(
+          el("div", "section-heading", `#${o.number} ${o.short_name} · ${isAst ? "AST 实测跨部件连线" : "主干契约连线明细"}`),
+          el("span", "muted mono", `出边 ${outgoing.length} · 入边 ${incoming.length}`)
+        );
+        panel.appendChild(head);
+
+        const grid = el("div", "edge-callout-grid");
+
+        function buildCol(title, list, dirType) {
+          const col = el("div", "stack-sm");
+          col.appendChild(el("div", "section-kicker", title));
+          if (!list.length) {
+            col.appendChild(el("div", "muted", "无跨部件连线"));
+            return col;
+          }
+          list.forEach((e) => {
+            const otherId = e.source === o.id ? e.target : e.source;
+            const other = ORGAN_BY_ID[otherId];
+            const item = el("div", "edge-item");
+            const top = el("div", "row-between");
+            const arrow = e.direction === "bidirectional" ? "↔" : (dirType === "out" ? "→" : "←");
+            const pair = el("strong", "mono", `${arrow} #${other ? other.number : "?"} ${other ? other.short_name : otherId}`);
+            top.appendChild(pair);
+            if (isAst) {
+              const meta = auditStatusMeta(e.kind);
+              const b = el("button", `badge ${meta.cls}`, `${e.count} 文件 · ${meta.short}`);
+              b.type = "button";
+              b.title = "点击前往第 4 页查看精确文件引用";
+              b.addEventListener("click", () => {
+                STATE.selectedMatrixCell = { source: e.source, target: e.target };
+                activateTab("storage-audit");
+                renderAuditSection();
+                const detailEl = document.getElementById("matrix-cell-detail");
+                if (detailEl) detailEl.scrollIntoView({ behavior: "smooth", block: "center" });
+              });
+              top.appendChild(b);
+            } else {
+              const kindCls = e.kind === "governance" ? "badge-amber" : e.kind === "data" ? "badge-green" : "badge-accent";
+              top.appendChild(el("span", `badge ${kindCls}`, e.kind || "primary"));
+            }
+            item.append(top, el("span", "muted", e.label || ""));
+            col.appendChild(item);
+          });
+          return col;
+        }
+
+        grid.append(
+          buildCol("出边 · 调用 / 写入", outgoing, "out"),
+          buildCol("入边 · 被调用 / 被依赖", incoming, "in")
+        );
+        panel.appendChild(grid);
+      }
+
+      function renderOrganInspector() {
+        const box = document.getElementById("organ-inspector");
+        box.replaceChildren();
+        const o = ORGAN_BY_ID[STATE.selectedOrganId];
+        if (!o) return;
+
+        const stats = o.stats || {};
+        const interfaces = o.interfaces || [];
+        const scannedFiles = o.scanned_files || [];
+
+        // Header
+        const head = el("div", "stack-sm");
+        const kickerRow = el("div", "row-between");
+        kickerRow.append(
+          el("span", "section-kicker", `ORGAN #${o.number} · LAYER ${o.layer ?? o.number}`),
+          o.is_foundation ? el("span", "badge badge-amber", "横切底座 / 安全红线") : el("span", "badge", o.id)
+        );
+        const title = el("h2", "", o.name);
+        title.style.cssText = "margin:0; font-size:16px; font-weight:600; line-height:1.35;";
+        const tagLine = el("p", "muted", o.tagline);
+        tagLine.style.cssText = "margin:0; font-size:12.5px;";
+        head.append(kickerRow, title, tagLine);
+
+        // 4 compact metrics
+        const metrics = el("div", "inspector-metrics");
+        const mData = [
+          { lbl: "Python", val: formatNum(stats.python_files || 0) },
+          { lbl: "代码行", val: formatNum(stats.total_lines || 0) },
+          { lbl: "公开符号", val: formatNum(stats.public_symbols || 0) },
+          { lbl: "核心接口", val: formatNum(interfaces.length) },
+        ];
+        mData.forEach((m) => {
+          const cell = el("div", "inspector-metric");
+          cell.append(el("span", "", m.lbl), el("strong", "", m.val));
+          metrics.appendChild(cell);
+        });
+
+        // Sub-tabs (accessible tablist)
+        const subTablist = el("div", "sub-tablist");
+        subTablist.setAttribute("role", "tablist");
+        subTablist.setAttribute("aria-label", "部件参考卡子视图");
+        const subDefs = [
+          { id: "overview", label: "概览与接口" },
+          { id: "files", label: `文件与符号 (${scannedFiles.length})` },
+          { id: "deps", label: "双向依赖" },
+        ];
+        const subBtns = subDefs.map((d) => {
+          const b = el("button", "", d.label);
+          b.type = "button";
+          b.setAttribute("role", "tab");
+          const active = STATE.inspectorTab === d.id;
+          b.setAttribute("aria-selected", active ? "true" : "false");
+          b.tabIndex = active ? 0 : -1;
+          b.addEventListener("click", () => {
+            STATE.inspectorTab = d.id;
+            renderOrganInspector();
+          });
+          subTablist.appendChild(b);
+          return b;
+        });
+        subTablist.addEventListener("keydown", (e) => {
+          const idx = subBtns.indexOf(document.activeElement);
+          if (idx === -1) return;
+          let next = null;
+          if (e.key === "ArrowRight") next = (idx + 1) % subBtns.length;
+          else if (e.key === "ArrowLeft") next = (idx - 1 + subBtns.length) % subBtns.length;
+          else if (e.key === "Home") next = 0;
+          else if (e.key === "End") next = subBtns.length - 1;
+          if (next !== null) {
+            e.preventDefault();
+            STATE.inspectorTab = subDefs[next].id;
+            renderOrganInspector();
+            const refreshed = box.querySelectorAll('.sub-tablist [role="tab"]')[next];
+            if (refreshed) refreshed.focus();
+          }
+        });
+
+        const body = el("div", "stack");
+
+        if (STATE.inspectorTab === "overview") {
+          // I/O definition list
+          const dl = el("dl", "io-def");
+          const dtIn = el("dt", "", "输入");
+          dtIn.style.color = "var(--accent)";
+          const dtOut = el("dt", "", "输出");
+          dtOut.style.color = "var(--green)";
+          dl.append(dtIn, el("dd", "", o.inputs || "—"), dtOut, el("dd", "", o.outputs || "—"));
+          body.appendChild(dl);
+
+          // Core interfaces list
+          const ifaceSec = el("div", "stack-sm");
+          ifaceSec.appendChild(el("div", "section-heading", `核心接口契约（${interfaces.length}）`));
+          if (!interfaces.length) {
+            ifaceSec.appendChild(el("div", "muted", "该部件尚未声明核心接口条目。"));
+          } else {
+            interfaces.forEach((iface) => {
+              const card = el("div", "iface-card");
+              const km = interfaceKindMeta(iface.kind);
+              const top = el("div", "row-between");
+              top.append(el("strong", "", iface.name), el("span", `badge ${km.cls}`, km.label));
+              const desc = el("div", "muted", iface.summary || "");
+              desc.style.fontSize = "12px";
+
+              const anchorStr = iface.line ? `${iface.file}:${iface.line}` : iface.file;
+              const anchorRow = el("div", "iface-anchor");
+              const leftA = el("span", "mono muted", iface.symbol ? `${anchorStr} · ${iface.symbol}` : anchorStr);
+              const actions = el("div", "row-inline no-print");
+              actions.appendChild(makeCopyButton(anchorStr, "复制"));
+              const jumpBtn = el("button", "btn-quiet", "在索引中定位 →");
+              jumpBtn.type = "button";
+              jumpBtn.style.color = "var(--accent)";
+              jumpBtn.addEventListener("click", () => locateInIndex(iface.file, iface.symbol));
+              actions.appendChild(jumpBtn);
+              anchorRow.append(leftA, actions);
+
+              card.append(top, desc, anchorRow);
+              ifaceSec.appendChild(card);
+            });
+          }
+          body.appendChild(ifaceSec);
+
+          // Pseudocode
+          const codeSec = el("div");
+          codeSec.append(
+            el("div", "section-heading", "C 级核心逻辑伪代码"),
+            renderPseudocode(o.pseudocode || "")
+          );
+          body.appendChild(codeSec);
+
+        } else if (STATE.inspectorTab === "files") {
+          const groups = o.module_groups || [];
+          const fileMap = new Map(scannedFiles.map((f) => [f.path, f]));
+          const groupedPaths = new Set();
+
+          groups.forEach((g) => {
+            const gFiles = (g.files || []).map((fp) => fileMap.get(fp)).filter(Boolean);
+            gFiles.forEach((f) => groupedPaths.add(f.path));
+            body.appendChild(renderInspectorFileGroup(g.title, g.role, gFiles));
+          });
+
+          const ungrouped = scannedFiles.filter((f) => !groupedPaths.has(f.path));
+          if (ungrouped.length) {
+            body.appendChild(renderInspectorFileGroup("其他归属文件", "由 owned_globs 归属该部件的源码模块", ungrouped));
+          }
+
+        } else if (STATE.inspectorTab === "deps") {
+          const outEdges = CROSS_EDGES.filter((e) => e.source_organ === o.id);
+          const inEdges = CROSS_EDGES.filter((e) => e.target_organ === o.id);
+
+          body.appendChild(renderInspectorDepDirection("调用了谁（出边跨部件引用）", outEdges, "target_organ", o.id));
+          body.appendChild(renderInspectorDepDirection("被谁调用（入边跨部件引用）", inEdges, "source_organ", o.id));
+        }
+
+        box.append(head, metrics, subTablist, body);
+      }
+
+      function renderInspectorFileGroup(title, role, files) {
+        const wrap = el("div", "stack-sm");
+        const head = el("div");
+        head.append(el("strong", "", title), el("div", "muted", role || ""));
+        head.firstChild.style.fontSize = "12.5px";
+        head.lastChild.style.fontSize = "11.5px";
+        wrap.appendChild(head);
+
+        files.forEach((f) => {
+          const det = el("details", "paper-details");
+          const sum = el("summary");
+          const left = el("span", "mono", f.path);
+          left.style.cssText = "color:var(--accent); font-size:12px; word-break:break-all; flex:1;";
+          const right = el("span", "muted mono", `${f.lines} 行 · ${(f.symbols || []).length} 符号`);
+          right.style.cssText = "font-size:11px; flex-shrink:0;";
+          sum.append(left, right);
+
+          const body = el("div", "details-body stack-sm");
+          if (f.summary) {
+            const s = el("div", "muted", f.summary);
+            s.style.fontSize = "12px";
+            body.appendChild(s);
+          }
+          const bar = el("div", "row-inline no-print");
+          bar.appendChild(makeCopyButton(f.path, "复制路径"));
+          const locBtn = el("button", "btn-quiet", "在索引中查看完整符号 →");
+          locBtn.type = "button";
+          locBtn.style.color = "var(--accent)";
+          locBtn.addEventListener("click", () => locateInIndex(f.path, null));
+          bar.appendChild(locBtn);
+          body.appendChild(bar);
+
+          const syms = f.symbols || [];
+          if (syms.length) {
+            const list = el("div", "stack-sm");
+            syms.forEach((sym) => {
+              const row = el("div", "row-between");
+              row.style.fontSize = "12px";
+              const leftS = el("span", "mono");
+              leftS.append(
+                el("span", "badge", sym.kind === "function" ? "fn" : sym.kind),
+                document.createTextNode(` ${sym.name}`)
+              );
+              const rightS = el("span", "row-inline");
+              rightS.append(
+                el("span", "mono muted", `:L${sym.line}`),
+                makeCopyButton(`${f.path}:${sym.line}`, "复制")
+              );
+              row.append(leftS, rightS);
+              list.appendChild(row);
+            });
+            body.appendChild(list);
+          }
+          det.append(sum, body);
+          wrap.appendChild(det);
+        });
+        return wrap;
+      }
+
+      function renderInspectorDepDirection(title, edges, counterpartKey, selfId) {
+        const sec = el("div", "stack-sm");
+        sec.appendChild(el("div", "section-heading", `${title}（${edges.length} 对）`));
+        if (!edges.length) {
+          sec.appendChild(el("div", "muted", "无跨部件文件引用。"));
+          return sec;
+        }
+        const byCounterpart = new Map();
+        edges.forEach((e) => {
+          const cid = e[counterpartKey];
+          if (!byCounterpart.has(cid)) byCounterpart.set(cid, []);
+          byCounterpart.get(cid).push(e);
+        });
+
+        for (const [cid, list] of byCounterpart.entries()) {
+          const other = ORGAN_BY_ID[cid];
+          const srcId = counterpartKey === "target_organ" ? selfId : cid;
+          const tgtId = counterpartKey === "target_organ" ? cid : selfId;
+          const rule = findAuditRule(srcId, tgtId);
+
+          const det = el("details", "paper-details");
+          if (rule && (rule.eval_status === "watch" || rule.eval_status === "violation")) det.open = true;
+          const sum = el("summary");
+          const sumLeft = el("span", "", `${other ? `#${other.number} ${other.short_name}` : cid}（${list.length} 对文件）`);
+          sumLeft.style.flex = "1";
+          sum.appendChild(sumLeft);
+          if (rule) {
+            const meta = auditStatusMeta(rule.eval_status);
+            sum.appendChild(el("span", `badge ${meta.cls}`, meta.short));
+          }
+          const body = el("div", "details-body stack-sm");
+          list.forEach((e) => {
+            const row = el("div", "sheet-inset stack-sm");
+            row.style.gap = "4px";
+            const pairRow = el("div", "row-inline");
+            const bSrc = el("button", "link-chip", e.source_file);
+            bSrc.type = "button";
+            bSrc.addEventListener("click", () => locateInIndex(e.source_file, null));
+            const bTgt = el("button", "link-chip", e.target_file);
+            bTgt.type = "button";
+            bTgt.addEventListener("click", () => locateInIndex(e.target_file, null));
+            pairRow.append(bSrc, el("span", "muted mono", "→"), bTgt);
+            row.appendChild(pairRow);
+            if (e.imports && e.imports.length) {
+              const imp = el("div", "muted mono", `imports: ${e.imports.join(", ")}`);
+              imp.style.fontSize = "11px";
+              row.appendChild(imp);
+            }
+            body.appendChild(row);
+          });
+          det.append(sum, body);
+          sec.appendChild(det);
+        }
+        return sec;
+      }
+
+      document.getElementById("mode-contract").addEventListener("click", () => {
+        STATE.diagramMode = "contract";
+        document.getElementById("mode-contract").setAttribute("aria-pressed", "true");
+        document.getElementById("mode-ast").setAttribute("aria-pressed", "false");
+        renderArchitectureDiagram();
+        renderSelectedEdgesPanel();
+      });
+      document.getElementById("mode-ast").addEventListener("click", () => {
+        STATE.diagramMode = "ast";
+        document.getElementById("mode-contract").setAttribute("aria-pressed", "false");
+        document.getElementById("mode-ast").setAttribute("aria-pressed", "true");
+        renderArchitectureDiagram();
+        renderSelectedEdgesPanel();
+      });
+
+      /* =====================================================================
+         9. TAB 2: Interface & Implementation Locator
+         ===================================================================== */
+      function buildLocatorOrganChips() {
+        const host = document.getElementById("locator-organ-chips");
+        host.replaceChildren();
+        const defs = [{ id: "all", label: "全部部件" }, ...ORGANS.map((o) => ({ id: o.id, label: `#${o.number} ${o.short_name}` }))];
+        defs.forEach((d) => {
+          const btn = el("button", "chip", d.label);
+          btn.type = "button";
+          btn.dataset.organFilter = d.id;
+          btn.setAttribute("aria-pressed", STATE.locatorOrgan === d.id ? "true" : "false");
+          btn.addEventListener("click", () => {
+            STATE.locatorOrgan = d.id;
+            syncLocatorChips();
+            renderLocator();
+          });
+          host.appendChild(btn);
+        });
+      }
+
+      function syncLocatorChips() {
+        document.querySelectorAll("[data-organ-filter]").forEach((b) => {
+          b.setAttribute("aria-pressed", b.dataset.organFilter === STATE.locatorOrgan ? "true" : "false");
+        });
+        document.querySelectorAll("[data-scope]").forEach((b) => {
+          b.setAttribute("aria-pressed", b.dataset.scope === STATE.locatorScope ? "true" : "false");
+        });
+      }
+
+      document.querySelectorAll("[data-scope]").forEach((b) => {
+        b.addEventListener("click", () => {
+          STATE.locatorScope = b.dataset.scope;
+          syncLocatorChips();
+          renderLocator();
+        });
+      });
+
+      const locatorSearchInput = document.getElementById("locator-search");
+      let searchDebounce = null;
+      locatorSearchInput.addEventListener("input", () => {
+        clearTimeout(searchDebounce);
+        searchDebounce = setTimeout(() => {
+          STATE.locatorQuery = locatorSearchInput.value.trim();
+          renderLocator();
+        }, 90);
+      });
+      locatorSearchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          locatorSearchInput.value = "";
+          STATE.locatorQuery = "";
+          renderLocator();
+        }
+      });
+
+      document.getElementById("btn-locator-reset").addEventListener("click", () => {
+        locatorSearchInput.value = "";
+        STATE.locatorQuery = "";
+        STATE.locatorOrgan = "all";
+        STATE.locatorScope = "all";
+        syncLocatorChips();
+        renderLocator();
+      });
+
+      document.getElementById("btn-expand-all-files").addEventListener("click", () => {
+        document.querySelectorAll("#locator-results details.file-card").forEach((d) => { d.open = true; });
+      });
+      document.getElementById("btn-collapse-all-files").addEventListener("click", () => {
+        document.querySelectorAll("#locator-results details.file-card").forEach((d) => { d.open = false; });
+      });
+
+      function matchesQuery(text, qLower) {
+        if (!qLower) return true;
+        return String(text || "").toLowerCase().includes(qLower);
+      }
+
+      function filterFileRecord(f, qLower) {
+        if (!qLower) {
+          return { matched: true, matchedSymbols: f.symbols || [], matchedHeader: false };
+        }
+        const headerHit =
+          matchesQuery(f.path, qLower) ||
+          matchesQuery(f.summary, qLower) ||
+          matchesQuery(f.group, qLower);
+
+        const matchedSymbols = [];
+        (f.symbols || []).forEach((sym) => {
+          const symHit = matchesQuery(sym.name, qLower) || matchesQuery(sym.summary, qLower);
+          const hitMethods = (sym.methods || []).filter(
+            (m) => matchesQuery(m.name, qLower) || matchesQuery(m.summary, qLower)
+          );
+          if (symHit || hitMethods.length > 0) {
+            matchedSymbols.push({
+              ...sym,
+              methods: symHit ? (sym.methods || []) : hitMethods,
+            });
+          }
+        });
+
+        if (headerHit) {
+          return { matched: true, matchedSymbols: f.symbols || [], matchedHeader: true };
+        }
+        return { matched: matchedSymbols.length > 0, matchedSymbols, matchedHeader: false };
+      }
+
+      function renderLocator() {
+        const host = document.getElementById("locator-results");
+        host.replaceChildren();
+
+        const q = STATE.locatorQuery;
+        const qLower = q.toLowerCase();
+        const organFilter = STATE.locatorOrgan;
+        const scope = STATE.locatorScope;
+
+        const visibleOrgans = organFilter === "all"
+          ? ORGANS
+          : ORGANS.filter((o) => o.id === organFilter);
+
+        // 1. Filter interfaces
+        const matchedInterfaces = (scope === "all" || scope === "interfaces")
+          ? ALL_INTERFACES.filter((iface) => {
+              if (organFilter !== "all" && iface.organ_id !== organFilter) return false;
+              if (!qLower) return true;
+              const org = ORGAN_BY_ID[iface.organ_id];
+              return (
+                matchesQuery(iface.name, qLower) ||
+                matchesQuery(iface.kind, qLower) ||
+                matchesQuery(iface.file, qLower) ||
+                matchesQuery(iface.symbol, qLower) ||
+                matchesQuery(iface.summary, qLower) ||
+                matchesQuery(org && org.short_name, qLower)
+              );
+            })
+          : [];
+
+        // 2. Filter files & symbols
+        let totalFilesHit = 0;
+        let totalSymbolsHit = 0;
+        const organFileBlocks = [];
+
+        if (scope === "all" || scope === "files") {
+          visibleOrgans.forEach((o) => {
+            const matchedFiles = [];
+            (o.scanned_files || []).forEach((f) => {
+              const res = filterFileRecord(f, qLower);
+              if (res.matched) {
+                totalFilesHit += 1;
+                totalSymbolsHit += res.matchedSymbols.length;
+                matchedFiles.push({ file: f, symbols: res.matchedSymbols });
+              }
+            });
+            if (matchedFiles.length) {
+              organFileBlocks.push({ organ: o, files: matchedFiles });
+            }
+          });
+        }
+
+        // Update live status counter
+        const statusParts = [];
+        if (scope === "all" || scope === "interfaces") statusParts.push(`命中 ${matchedInterfaces.length} 个核心接口`);
+        if (scope === "all" || scope === "files") statusParts.push(`${totalFilesHit} 个文件 · ${totalSymbolsHit} 个公开符号`);
+        document.getElementById("locator-status").textContent = statusParts.join(" · ");
+
+        // Empty state
+        if (!matchedInterfaces.length && !organFileBlocks.length) {
+          const empty = el("div", "sheet stack-sm");
+          empty.style.alignItems = "flex-start";
+          empty.append(
+            el("strong", "", `未找到匹配「${q}」的接口、文件或公开符号`),
+            el("div", "muted", "可以尝试输入模块文件名片段、英文类名/方法名、或清除部件筛选。")
+          );
+          const resetBtn = el("button", "btn btn-accent", "清空检索条件");
+          resetBtn.type = "button";
+          resetBtn.addEventListener("click", () => document.getElementById("btn-locator-reset").click());
+          empty.appendChild(resetBtn);
+          host.appendChild(empty);
+          return;
+        }
+
+        // Section A: Core Interfaces Quick-Reference Table
+        if ((scope === "all" || scope === "interfaces") && matchedInterfaces.length) {
+          const secA = el("div", "stack-sm");
+          const wrap = el("div", "table-wrapper");
+          wrap.tabIndex = 0;
+          wrap.setAttribute("role", "region");
+          wrap.setAttribute("aria-labelledby", "interfaces-table-caption");
+
+          const table = el("table", "manual-table stackable");
+          table.style.setProperty("--label-2", '"类型"');
+          table.style.setProperty("--label-3", '"所属部件"');
+          table.style.setProperty("--label-4", '"实现位置"');
+          table.style.setProperty("--label-5", '"职责说明"');
+
+          const cap = el("caption", "", `核心接口契约速查表（${matchedInterfaces.length} 项）`);
+          cap.id = "interfaces-table-caption";
+          table.appendChild(cap);
+
+          const thead = el("thead");
+          const htr = el("tr");
+          ["接口名称", "类型", "所属部件", "实现位置 (file:line)", "职责说明"].forEach((h) => {
+            htr.appendChild(el("th", "", h));
+          });
+          thead.appendChild(htr);
+          table.appendChild(thead);
+
+          const tbody = el("tbody");
+          matchedInterfaces.forEach((iface) => {
+            const tr = el("tr");
+            const org = ORGAN_BY_ID[iface.organ_id];
+            const km = interfaceKindMeta(iface.kind);
+
+            const thName = el("th");
+            thName.setAttribute("scope", "row");
+            appendHighlighted(thName, iface.name, q);
+
+            const tdKind = el("td");
+            tdKind.appendChild(el("span", `badge ${km.cls}`, km.label));
+
+            const tdOrg = el("td");
+            tdOrg.appendChild(el("span", "badge", org ? `#${org.number} ${org.short_name}` : iface.organ_id));
+
+            const tdLoc = el("td");
+            const anchorStr = iface.line ? `${iface.file}:${iface.line}` : iface.file;
+            const locRow = el("div", "row-inline");
+            const jumpChip = el("button", "link-chip");
+            jumpChip.type = "button";
+            jumpChip.title = "点击定位下方文件符号卡片";
+            appendHighlighted(jumpChip, anchorStr, q);
+            if (iface.symbol) {
+              jumpChip.appendChild(document.createTextNode(` (${iface.symbol})`));
+            }
+            jumpChip.addEventListener("click", () => locateInIndex(iface.file, iface.symbol));
+            locRow.append(jumpChip, makeCopyButton(anchorStr, "复制"));
+            tdLoc.appendChild(locRow);
+
+            const tdSum = el("td", "muted");
+            appendHighlighted(tdSum, iface.summary || "—", q);
+
+            tr.append(thName, tdKind, tdOrg, tdLoc, tdSum);
+            tbody.appendChild(tr);
+          });
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+          secA.appendChild(wrap);
+          host.appendChild(secA);
+        }
+
+        // Section B: Files & Public Symbols Directory
+        if (organFileBlocks.length) {
+          const secB = el("div", "stack");
+          organFileBlocks.forEach(({ organ, files }) => {
+            const orgWrap = el("div");
+            const orgHead = el("div", "organ-section-head");
+            orgHead.append(
+              el("strong", "", `#${organ.number} ${organ.name}`),
+              el("span", "muted mono", `${files.length} 个文件`)
+            );
+            orgWrap.appendChild(orgHead);
+
+            // Group files by f.group preserving order
+            const byGroup = new Map();
+            files.forEach((entry) => {
+              const gName = entry.file.group || "未分组模块";
+              if (!byGroup.has(gName)) byGroup.set(gName, []);
+              byGroup.get(gName).push(entry);
+            });
+
+            for (const [gName, entries] of byGroup.entries()) {
+              const gHead = el("div", "group-subhead");
+              gHead.append(el("span", "", gName), el("span", "badge", `${entries.length}`));
+              orgWrap.appendChild(gHead);
+
+              entries.forEach(({ file, symbols }) => {
+                const det = el("details", "paper-details file-card");
+                det.dataset.filePath = file.path;
+                if (qLower) det.open = true;
+
+                const sum = el("summary");
+                const sumLeft = el("div", "file-summary-left");
+                const pathEl = el("span", "file-path-code");
+                appendHighlighted(pathEl, file.path, q);
+                sumLeft.appendChild(pathEl);
+                if (file.summary) {
+                  const sumText = el("span", "muted");
+                  sumText.style.fontSize = "12px";
+                  appendHighlighted(sumText, file.summary, q);
+                  sumLeft.appendChild(sumText);
+                }
+
+                const sumRight = el("div", "row-inline");
+                sumRight.style.flexShrink = "0";
+                sumRight.append(
+                  el("span", "badge", `${file.lines} 行`),
+                  el("span", "badge", `${(file.symbols || []).length} 符号`),
+                  makeCopyButton(file.path, "复制路径")
+                );
+                sum.append(sumLeft, sumRight);
+
+                const body = el("div", "details-body");
+                if (symbols.length) {
+                  const symList = el("div", "symbol-list");
+                  symbols.forEach((sym) => {
+                    const symItem = el("div", "symbol-item");
+                    symItem.dataset.symbolName = sym.name;
+
+                    const symTop = el("div", "row-between");
+                    const symLeft = el("div", "row-inline");
+                    symLeft.appendChild(el("span", "badge badge-accent", sym.kind === "function" ? "fn" : sym.kind));
+                    const symNameEl = el("strong", "mono");
+                    symNameEl.style.fontSize = "12.5px";
+                    appendHighlighted(symNameEl, sym.name, q);
+                    symLeft.appendChild(symNameEl);
+
+                    const symRight = el("div", "row-inline");
+                    symRight.append(
+                      el("span", "mono muted", `:L${sym.line}`),
+                      makeCopyButton(`${file.path}:${sym.line}`, "复制行号")
+                    );
+                    symTop.append(symLeft, symRight);
+                    symItem.appendChild(symTop);
+
+                    if (sym.summary) {
+                      const symDesc = el("div", "muted");
+                      symDesc.style.cssText = "font-size:12px; margin-top:3px;";
+                      appendHighlighted(symDesc, sym.summary, q);
+                      symItem.appendChild(symDesc);
+                    }
+
+                    if (sym.methods && sym.methods.length) {
+                      const mList = el("div", "method-list");
+                      sym.methods.forEach((m) => {
+                        const mRow = el("div", "method-row");
+                        const mLeft = el("div", "row-inline");
+                        const mName = el("span", "mono");
+                        mName.style.fontWeight = "500";
+                        appendHighlighted(mName, `${m.name}()`, q);
+                        mLeft.appendChild(mName);
+                        if (m.summary) {
+                          const mDesc = el("span", "muted");
+                          mDesc.appendChild(document.createTextNode("— "));
+                          appendHighlighted(mDesc, m.summary, q);
+                          mLeft.appendChild(mDesc);
+                        }
+                        const mRight = el("div", "row-inline");
+                        mRight.append(
+                          el("span", "mono faint", `:L${m.line}`),
+                          makeCopyButton(`${file.path}:${m.line}`, "复制")
+                        );
+                        mRow.append(mLeft, mRight);
+                        mList.appendChild(mRow);
+                      });
+                      symItem.appendChild(mList);
+                    }
+                    symList.appendChild(symItem);
+                  });
+                  body.appendChild(symList);
+                } else {
+                  body.appendChild(el("div", "muted", "该文件无顶层公开类或函数符号。"));
+                }
+
+                // Internal dependency footprint
+                const importsIn = file.imports_internal || [];
+                const importedBy = file.imported_by || [];
+                if (importsIn.length || importedBy.length) {
+                  const depFoot = el("div", "dep-footer");
+                  if (importsIn.length) {
+                    const r1 = el("div", "row-inline");
+                    r1.appendChild(el("span", "muted", `依赖内部模块 (${importsIn.length})：`));
+                    importsIn.forEach((p) => {
+                      const c = el("button", "link-chip", p);
+                      c.type = "button";
+                      c.addEventListener("click", () => locateInIndex(p, null));
+                      r1.appendChild(c);
+                    });
+                    depFoot.appendChild(r1);
+                  }
+                  if (importedBy.length) {
+                    const r2 = el("div", "row-inline");
+                    r2.appendChild(el("span", "muted", `被内部模块引用 (${importedBy.length})：`));
+                    importedBy.forEach((p) => {
+                      const c = el("button", "link-chip", p);
+                      c.type = "button";
+                      c.addEventListener("click", () => locateInIndex(p, null));
+                      r2.appendChild(c);
+                    });
+                    depFoot.appendChild(r2);
+                  }
+                  body.appendChild(depFoot);
+                }
+
+                det.append(sum, body);
+                orgWrap.appendChild(det);
+              });
+            }
+            secB.appendChild(orgWrap);
+          });
+          host.appendChild(secB);
+        }
+      }
+
+      /* =====================================================================
+         10. TAB 3: Lifelines (Swimlane SVG + Step Mode + Full Table Mode)
+         ===================================================================== */
+      function getSelectedFlow() {
+        return LIFELINES.find((f) => f.id === STATE.selectedFlowId) || LIFELINES[0] || null;
+      }
+
+      function renderLifelinePills() {
+        const host = document.getElementById("lifeline-pills");
+        host.replaceChildren();
+        LIFELINES.forEach((f) => {
+          const btn = el("button", "chip", f.title);
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", f.id === STATE.selectedFlowId ? "true" : "false");
+          btn.addEventListener("click", () => {
+            STATE.selectedFlowId = f.id;
+            STATE.currentStep = 0;
+            renderLifelinePills();
+            renderLifelineView();
+          });
+          host.appendChild(btn);
+        });
+      }
+
+      function renderSwimlaneSvg(flow) {
+        const svg = document.getElementById("swimlane-svg");
+        svg.replaceChildren();
+        if (!flow || !ORGANS.length) return;
+
+        const steps = flow.steps || [];
+        const LEFT_COL = 136;
+        const RIGHT_PAD = 32;
+        const TOP_PAD = 24;
+        const LANE_H = 38;
+        const W = Math.max(760, LEFT_COL + steps.length * 74 + RIGHT_PAD);
+        const H = TOP_PAD + ORGANS.length * LANE_H + 22;
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+        const laneY = {};
+        ORGANS.forEach((o, idx) => {
+          const y = TOP_PAD + idx * LANE_H + LANE_H / 2;
+          laneY[o.id] = y;
+          svg.appendChild(svgEl("line", {
+            x1: LEFT_COL - 6,
+            y1: y,
+            x2: W - RIGHT_PAD + 10,
+            y2: y,
+            stroke: "var(--rule)",
+            "stroke-width": 1,
+            "stroke-dasharray": o.is_foundation ? "3 3" : "none",
+          }));
+          svg.appendChild(svgEl("text", {
+            x: 12,
+            y: y + 4,
+            fill: "var(--ink-muted)",
+            "font-size": "11.5",
+            "font-weight": "500",
+          }, `#${o.number} ${truncate(o.short_name, 8)}`));
+        });
+
+        if (!steps.length) return;
+        const spanW = W - LEFT_COL - RIGHT_PAD;
+        const stepX = (i) => steps.length === 1 ? LEFT_COL + spanW / 2 : LEFT_COL + 18 + (spanW - 36) * (i / (steps.length - 1));
+
+        // Connector path linking steps in order
+        let d = "";
+        steps.forEach((s, i) => {
+          const x = stepX(i);
+          const y = laneY[s.organ] ?? (TOP_PAD + LANE_H / 2);
+          if (i === 0) d += `M ${x} ${y}`;
+          else {
+            const prevX = stepX(i - 1);
+            const prevY = laneY[steps[i - 1].organ] ?? (TOP_PAD + LANE_H / 2);
+            const midX = (prevX + x) / 2;
+            d += ` L ${midX} ${prevY} L ${midX} ${y} L ${x} ${y}`;
+          }
+        });
+        svg.appendChild(svgEl("path", {
+          d,
+          fill: "none",
+          stroke: "var(--rule-strong)",
+          "stroke-width": 1.6,
+        }));
+
+        // Step nodes
+        steps.forEach((s, i) => {
+          const x = stepX(i);
+          const y = laneY[s.organ] ?? (TOP_PAD + LANE_H / 2);
+          const active = i === STATE.currentStep;
+
+          const g = svgEl("g", {
+            class: "swim-node",
+            tabindex: "0",
+            role: "button",
+            "aria-label": `Step ${i + 1}: ${s.code}`,
+            "data-active": active ? "true" : "false",
+          });
+          g.appendChild(svgEl("title", {}, `Step ${i + 1}: ${s.code}${s.guard ? " [守卫: " + s.guard + "]" : ""}`));
+          g.appendChild(svgEl("circle", { cx: x, cy: y, r: active ? 13 : 11 }));
+          g.appendChild(svgEl("text", {
+            x,
+            y: y + 4,
+            "text-anchor": "middle",
+            fill: active ? "var(--sheet)" : "var(--ink)",
+            "font-family": "var(--font-mono)",
+            "font-size": "11",
+            "font-weight": "600",
+          }, String(i + 1)));
+
+          // Rust-amber diamond guard marker
+          if (s.guard) {
+            g.appendChild(svgEl("polygon", {
+              points: `${x},${y - 21} ${x + 5},${y - 16} ${x},${y - 11} ${x - 5},${y - 16}`,
+              fill: "var(--amber)",
+            }));
+          }
+
+          const pick = () => {
+            STATE.currentStep = i;
+            renderLifelineView();
+            if (STATE.lifelineMode === "table") {
+              const row = document.getElementById(`lifeline-row-${i}`);
+              if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+            }
+          };
+          g.addEventListener("click", pick);
+          g.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); }
+          });
+          svg.appendChild(g);
+        });
+      }
+
+      function renderLifelineView() {
+        const flow = getSelectedFlow();
+        const body = document.getElementById("lifeline-body");
+        body.replaceChildren();
+        if (!flow) {
+          body.appendChild(el("div", "sheet muted", "暂无运行生命线数据。"));
+          return;
+        }
+        const steps = flow.steps || [];
+        if (STATE.currentStep >= steps.length) STATE.currentStep = 0;
+
+        document.getElementById("flow-title").textContent = flow.title;
+        document.getElementById("flow-summary").textContent = flow.summary;
+        const guardCount = steps.filter((s) => Boolean(s.guard)).length;
+        document.getElementById("flow-meta-badge").textContent =
+          `${steps.length} 步` + (guardCount > 0 ? ` · ${guardCount} 处安全守卫` : "");
+
+        renderSwimlaneSvg(flow);
+
+        if (STATE.lifelineMode === "table") {
+          const wrap = el("div", "table-wrapper no-max-h");
+          wrap.tabIndex = 0;
+          wrap.setAttribute("role", "region");
+          wrap.setAttribute("aria-labelledby", "lifeline-table-caption");
+
+          const table = el("table", "manual-table stackable");
+          table.style.setProperty("--label-2", '"所属部件"');
+          table.style.setProperty("--label-3", '"执行伪代码"');
+          table.style.setProperty("--label-4", '"说明与安全守卫"');
+          table.style.setProperty("--label-5", '"源码锚点"');
+
+          const cap = el("caption", "", `${flow.title} — 全链步骤对照表`);
+          cap.id = "lifeline-table-caption";
+          table.appendChild(cap);
+
+          const thead = el("thead");
+          const htr = el("tr");
+          ["步骤", "所属部件", "执行伪代码", "说明与安全守卫", "源码锚点"].forEach((h) => htr.appendChild(el("th", "", h)));
+          thead.appendChild(htr);
+          table.appendChild(thead);
+
+          const tbody = el("tbody");
+          steps.forEach((s, idx) => {
+            const tr = el("tr");
+            tr.id = `lifeline-row-${idx}`;
+            if (idx === STATE.currentStep) tr.style.background = "var(--accent-soft)";
+            const org = ORGAN_BY_ID[s.organ];
+
+            const thStep = el("th", "mono", String(idx + 1).padStart(2, "0"));
+            thStep.setAttribute("scope", "row");
+
+            const tdOrg = el("td");
+            tdOrg.appendChild(el("span", "badge", org ? `#${org.number} ${org.short_name}` : s.organ));
+
+            const tdCode = el("td", "mono", s.code);
+            tdCode.style.fontSize = "12px";
+
+            const tdExp = el("td");
+            tdExp.appendChild(el("div", "", s.explain));
+            if (s.guard) {
+              const gBox = el("div", "guard-callout", `安全守卫：${s.guard}`);
+              gBox.style.marginTop = "6px";
+              tdExp.appendChild(gBox);
+            }
+
+            const tdFiles = el("td");
+            const chips = el("div", "row-inline");
+            (s.files || []).forEach((fp) => {
+              const btn = el("button", "link-chip", s.symbol ? `${fp} · ${s.symbol}` : fp);
+              btn.type = "button";
+              btn.addEventListener("click", () => locateInIndex(fp, s.symbol));
+              chips.appendChild(btn);
+            });
+            tdFiles.appendChild(chips);
+
+            tr.append(thStep, tdOrg, tdCode, tdExp, tdFiles);
+            tbody.appendChild(tr);
+          });
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+          body.appendChild(wrap);
+          return;
+        }
+
+        // Step-by-step inspection mode
+        const st = steps[STATE.currentStep];
+        if (!st) return;
+        const org = ORGAN_BY_ID[st.organ];
+
+        const grid = el("div", "grid-12");
+
+        // Left: Active Step Detail Card
+        const leftCol = el("div", "col-5 stack");
+        const detailCard = el("div", "sheet stack");
+
+        const topRow = el("div", "row-between");
+        topRow.append(
+          el("span", "badge badge-accent", `Step ${STATE.currentStep + 1} / ${steps.length}`),
+          el("span", "badge", org ? `#${org.number} ${org.short_name}` : st.organ)
+        );
+        detailCard.appendChild(topRow);
+
+        if (st.guard) {
+          detailCard.appendChild(el("div", "guard-callout", `安全守卫：${st.guard}`));
+        }
+
+        detailCard.appendChild(renderPseudocode(st.code));
+
+        const exp = el("div", "", st.explain);
+        exp.style.fontSize = "13.5px";
+        detailCard.appendChild(exp);
+
+        // Source file anchors (click to locate in Tab 2)
+        const filesBox = el("div", "stack-sm");
+        filesBox.style.cssText = "padding-top:10px; border-top:1px solid var(--rule);";
+        filesBox.appendChild(el("div", "section-kicker", "源码锚点（点击跳转到接口与实现索引）"));
+        const fList = el("div", "row-inline");
+        (st.files || []).forEach((fp) => {
+          const anchorWrap = el("span", "row-inline");
+          anchorWrap.style.gap = "4px";
+          const chip = el("button", "link-chip", st.symbol ? `${fp} · ${st.symbol}` : fp);
+          chip.type = "button";
+          chip.addEventListener("click", () => locateInIndex(fp, st.symbol));
+          anchorWrap.append(chip, makeCopyButton(fp, "复制"));
+          fList.appendChild(anchorWrap);
+        });
+        filesBox.appendChild(fList);
+        detailCard.appendChild(filesBox);
+
+        // Prev / Next controls
+        const navRow = el("div", "row-between no-print");
+        navRow.style.cssText = "padding-top:10px; border-top:1px solid var(--rule);";
+        const btns = el("div", "row-inline");
+        const prevBtn = el("button", "btn", "← 上一步");
+        prevBtn.type = "button";
+        prevBtn.addEventListener("click", () => {
+          STATE.currentStep = (STATE.currentStep - 1 + steps.length) % steps.length;
+          renderLifelineView();
+        });
+        const nextBtn = el("button", "btn btn-accent", "下一步 →");
+        nextBtn.type = "button";
+        nextBtn.addEventListener("click", () => {
+          STATE.currentStep = (STATE.currentStep + 1) % steps.length;
+          renderLifelineView();
+        });
+        btns.append(prevBtn, nextBtn);
+        navRow.append(btns, el("span", "faint mono", "键盘 ← / → 切步"));
+        detailCard.appendChild(navRow);
+
+        leftCol.appendChild(detailCard);
+
+        // Right: Complete step sequence list
+        const rightCol = el("div", "col-7 sheet stack-sm");
+        const listHead = el("div", "row-between");
+        listHead.style.cssText = "padding-bottom:8px; border-bottom:1px solid var(--rule);";
+        listHead.append(
+          el("span", "section-heading", "控制流步骤清单（点击任意行跳转）"),
+          el("span", "muted mono", "均已校验源码路径")
+        );
+        rightCol.appendChild(listHead);
+
+        const listWrap = el("div", "stack-sm");
+        listWrap.style.gap = "4px";
+        steps.forEach((s, idx) => {
+          const btn = el("button", "step-list-btn");
+          btn.type = "button";
+          if (idx === STATE.currentStep) btn.setAttribute("aria-current", "step");
+
+          const leftS = el("span", "mono");
+          leftS.style.cssText = "display:flex; gap:10px; min-width:0;";
+          leftS.append(
+            el("span", "faint", String(idx + 1).padStart(2, "0")),
+            el("span", "", s.code)
+          );
+
+          const rightS = el("span", "row-inline");
+          rightS.style.flexShrink = "0";
+          if (s.guard) rightS.appendChild(el("span", "badge badge-amber", "守卫"));
+          const sOrg = ORGAN_BY_ID[s.organ];
+          rightS.appendChild(el("span", "badge", sOrg ? `#${sOrg.number} ${sOrg.short_name}` : s.organ));
+
+          btn.append(leftS, rightS);
+          btn.addEventListener("click", () => {
+            STATE.currentStep = idx;
+            renderLifelineView();
+          });
+          listWrap.appendChild(btn);
+        });
+        rightCol.appendChild(listWrap);
+
+        grid.append(leftCol, rightCol);
+        body.appendChild(grid);
+      }
+
+      document.getElementById("lifeline-mode-step").addEventListener("click", () => {
+        STATE.lifelineMode = "step";
+        document.getElementById("lifeline-mode-step").setAttribute("aria-pressed", "true");
+        document.getElementById("lifeline-mode-table").setAttribute("aria-pressed", "false");
+        renderLifelineView();
+      });
+      document.getElementById("lifeline-mode-table").addEventListener("click", () => {
+        STATE.lifelineMode = "table";
+        document.getElementById("lifeline-mode-step").setAttribute("aria-pressed", "false");
+        document.getElementById("lifeline-mode-table").setAttribute("aria-pressed", "true");
+        renderLifelineView();
+      });
+
+      /* =====================================================================
+         11. TAB 4: Storage Data-Flow SVG + Storage Table + Architecture Audit
+         ===================================================================== */
+      function renderStorageDiagram() {
+        const svg = document.getElementById("storage-flow-svg");
+        svg.replaceChildren();
+        svg.setAttribute("viewBox", "0 0 860 250");
+
+        const defs = svgEl("defs");
+        [["green", "var(--green)"], ["accent", "var(--accent)"], ["muted", "var(--rule-strong)"]].forEach(([k, col]) => {
+          const m = svgEl("marker", {
+            id: `st-arrow-${k}`,
+            viewBox: "0 0 10 10",
+            refX: "8.5",
+            refY: "5",
+            markerWidth: "6.5",
+            markerHeight: "6.5",
+            orient: "auto",
+          });
+          m.appendChild(svgEl("path", { d: "M 1 1.8 L 8.8 5 L 1 8.2 z", fill: col }));
+          defs.appendChild(m);
+        });
+        svg.appendChild(defs);
+
+        function drawStorageBox(x, y, w, h, tier, title, sub, stroke, fill, dashed) {
+          const g = svgEl("g");
+          g.appendChild(svgEl("rect", {
+            x, y, width: w, height: h, rx: 5,
+            fill: fill || "var(--sheet)",
+            stroke,
+            "stroke-width": 1.5,
+            "stroke-dasharray": dashed ? "5 3" : "none",
+          }));
+          g.appendChild(svgEl("rect", {
+            x: x + 12, y: y + 11, width: 44, height: 19, rx: 3,
+            fill: "var(--inset)", stroke, "stroke-width": 1,
+          }));
+          g.appendChild(svgEl("text", {
+            x: x + 34, y: y + 24, "text-anchor": "middle",
+            fill: stroke, "font-family": "var(--font-mono)", "font-size": "10.5", "font-weight": "600",
+          }, tier));
+          g.appendChild(svgEl("text", {
+            x: x + 64, y: y + 24.5, fill: "var(--ink)", "font-size": "13", "font-weight": "600",
+          }, title));
+          g.appendChild(svgEl("text", {
+            x: x + 12, y: y + 50, fill: "var(--ink-muted)", "font-size": "11.5",
+          }, sub));
+          svg.appendChild(g);
+        }
+
+        // 4 canonical storage nodes
+        drawStorageBox(20, 24, 218, 74, "L2", "PersonalLog (WAL)", "只追加不可变原始事件流水", "var(--green)", "var(--green-soft)", false);
+        drawStorageBox(326, 24, 212, 74, "L1", "active-state.yaml", "轻量活跃工作记忆黑板", "var(--accent)", "var(--accent-soft)", false);
+        drawStorageBox(626, 24, 214, 74, "L3", "PersonalWiki", "长期认知真值 · Git 托管", "var(--green)", "var(--green-soft)", false);
+        drawStorageBox(326, 146, 212, 68, "CACHE", ".cache/index.sqlite", "SQLite FTS5 派生缓存 · 可随时重建", "var(--rule-strong)", "var(--inset)", true);
+
+        // Arrows
+        // L2 -> L1
+        svg.appendChild(svgEl("path", {
+          d: "M 240 61 L 322 61",
+          fill: "none", stroke: "var(--accent)", "stroke-width": 1.6,
+          "marker-end": "url(#st-arrow-accent)",
+        }));
+        svg.appendChild(svgEl("text", {
+          x: 281, y: 50, "text-anchor": "middle", fill: "var(--accent)", "font-size": "10", "font-weight": "500",
+        }, "空闲 30m/跨天"));
+        svg.appendChild(svgEl("text", {
+          x: 281, y: 76, "text-anchor": "middle", fill: "var(--ink-muted)", "font-size": "10",
+        }, "自动归约"));
+
+        // L1 -> L3
+        svg.appendChild(svgEl("path", {
+          d: "M 540 61 L 622 61",
+          fill: "none", stroke: "var(--green)", "stroke-width": 1.6,
+          "marker-end": "url(#st-arrow-green)",
+        }));
+        svg.appendChild(svgEl("text", {
+          x: 581, y: 50, "text-anchor": "middle", fill: "var(--green)", "font-size": "10", "font-weight": "500",
+        }, "Distiller"));
+        svg.appendChild(svgEl("text", {
+          x: 581, y: 76, "text-anchor": "middle", fill: "var(--amber)", "font-size": "10", "font-weight": "600",
+        }, "+ 审批门"));
+
+        // L2 -> Cache
+        svg.appendChild(svgEl("path", {
+          d: "M 129 100 L 129 180 L 322 180",
+          fill: "none", stroke: "var(--rule-strong)", "stroke-width": 1.4, "stroke-dasharray": "4 3",
+          "marker-end": "url(#st-arrow-muted)",
+        }));
+        svg.appendChild(svgEl("text", {
+          x: 228, y: 171, "text-anchor": "middle", fill: "var(--ink-muted)", "font-size": "10.5",
+        }, "可销毁重建索引派生"));
+
+        // Trust boundary footer strip inside SVG
+        svg.appendChild(svgEl("rect", {
+          x: 24, y: 224, width: 812, height: 20, rx: 3,
+          fill: "var(--amber-soft)", stroke: "var(--amber-rule)", "stroke-width": 1,
+        }));
+        svg.appendChild(svgEl("text", {
+          x: 430, y: 238, "text-anchor": "middle",
+          fill: "var(--amber)", "font-family": "var(--font-mono)", "font-size": "10.5",
+        }, "信任硬红线：external_untrusted 置位 tainted=true，严禁未经审批门直接写入 L3 PersonalWiki"));
+      }
+
+      function renderStorageTable() {
+        const host = document.getElementById("storage-table-host");
+        host.replaceChildren();
+        if (!STORAGE_LAYERS.length) {
+          host.appendChild(el("div", "sheet muted", "暂无存储层配置数据。"));
+          return;
+        }
+
+        const wrap = el("div", "table-wrapper no-max-h");
+        wrap.tabIndex = 0;
+        wrap.setAttribute("role", "region");
+        wrap.setAttribute("aria-labelledby", "storage-table-caption");
+
+        const table = el("table", "manual-table stackable");
+        table.style.setProperty("--label-2", '"物理位置"');
+        table.style.setProperty("--label-3", '"写入方"');
+        table.style.setProperty("--label-4", '"读取方"');
+        table.style.setProperty("--label-5", '"权限与信任边界"');
+        table.style.setProperty("--label-6", '"核心职责"');
+
+        const cap = el("caption", "", `主权存储与持久化层清单（${STORAGE_LAYERS.length} 层）`);
+        cap.id = "storage-table-caption";
+        table.appendChild(cap);
+
+        const thead = el("thead");
+        const htr = el("tr");
+        ["存储层级", "物理位置", "写入方", "读取方", "权限与信任边界", "核心职责"].forEach((h) => htr.appendChild(el("th", "", h)));
+        thead.appendChild(htr);
+        table.appendChild(thead);
+
+        const tbody = el("tbody");
+        STORAGE_LAYERS.forEach((s) => {
+          const tr = el("tr");
+
+          const thLayer = el("th");
+          thLayer.setAttribute("scope", "row");
+          const layerRow = el("div", "row-inline");
+          if (s.tier) layerRow.appendChild(el("span", "badge badge-green", s.tier));
+          layerRow.appendChild(el("span", "", s.layer));
+          thLayer.appendChild(layerRow);
+
+          const tdLoc = el("td", "mono", s.location);
+          tdLoc.style.fontSize = "12px";
+
+          const tdWriters = el("td");
+          if (Array.isArray(s.writers) && s.writers.length) {
+            const wWrap = el("div", "row-inline");
+            s.writers.forEach((w) => wWrap.appendChild(el("span", "badge", w)));
+            tdWriters.appendChild(wWrap);
+          } else {
+            tdWriters.textContent = "—";
+          }
+
+          const tdReaders = el("td");
+          if (Array.isArray(s.readers) && s.readers.length) {
+            const rWrap = el("div", "row-inline");
+            s.readers.forEach((r) => rWrap.appendChild(el("span", "badge", r)));
+            tdReaders.appendChild(rWrap);
+          } else {
+            tdReaders.textContent = "—";
+          }
+
+          const tdAccess = el("td");
+          tdAccess.appendChild(el("div", "", s.access || "—"));
+          if (s.trust_boundary) {
+            const tb = el("div", "muted", `信任边界：${s.trust_boundary}`);
+            tb.style.cssText = "font-size:11.5px; margin-top:4px; color:var(--amber);";
+            tdAccess.appendChild(tb);
+          }
+
+          const tdPurpose = el("td", "muted", s.purpose || "—");
+
+          tr.append(thLayer, tdLoc, tdWriters, tdReaders, tdAccess, tdPurpose);
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        host.appendChild(wrap);
+      }
+
+      function renderAuditSection() {
+        // Summary strip
+        const strip = document.getElementById("audit-summary-strip");
+        strip.replaceChildren();
+
+        const forbiddenTotal = AUDIT_RULES.filter((r) => r.rule_status === "forbidden").length;
+        const forbiddenPass = AUDIT_RULES.filter((r) => r.rule_status === "forbidden" && r.eval_status !== "violation").length;
+        const violationCount = AUDIT_RULES.filter((r) => r.eval_status === "violation").length;
+        const watchCount = AUDIT_RULES.filter((r) => r.eval_status === "watch").length;
+
+        if (violationCount > 0 || AUDIT.status === "violation") {
+          strip.appendChild(el("span", "badge badge-crimson", `发现 ${violationCount} 项红线违规`));
+        } else if (watchCount > 0 || AUDIT.status === "clean_with_watch") {
+          strip.appendChild(el("span", "badge badge-amber", `硬红线 0 违规 · ${watchCount} 项观察边`));
+        } else {
+          strip.appendChild(el("span", "badge badge-green", "硬红线 0 违规 · 依赖洁净"));
+        }
+        strip.append(
+          el("span", "badge", `禁止规则通过 ${forbiddenPass}/${forbiddenTotal}`),
+          el("span", "badge", `跨部件引用 ${CROSS_EDGES.length} 对`)
+        );
+
+        // N×N AST Dependency Matrix
+        const matHost = document.getElementById("audit-matrix-host");
+        matHost.replaceChildren();
+
+        const wrap = el("div", "table-wrapper no-max-h");
+        wrap.tabIndex = 0;
+        wrap.setAttribute("role", "region");
+        wrap.setAttribute("aria-labelledby", "matrix-table-caption");
+
+        const table = el("table", "manual-table");
+        const cap = el("caption", "", "部件间 AST 实测依赖矩阵（行 = 调用方 Source → 列 = 被调方 Target；数值 = 调用方涉及文件数，点击非零单元格展开全部文件引用对）");
+        cap.id = "matrix-table-caption";
+        table.appendChild(cap);
+
+        const thead = el("thead");
+        const htr = el("tr");
+        htr.appendChild(el("th", "", "调用方 \\ 被调方"));
+        ORGANS.forEach((colOrg) => {
+          htr.appendChild(el("th", "mono", `#${colOrg.number} ${colOrg.short_name}`));
+        });
+        thead.appendChild(htr);
+        table.appendChild(thead);
+
+        const tbody = el("tbody");
+        ORGANS.forEach((rowOrg) => {
+          const tr = el("tr");
+          const th = el("th", "mono", `#${rowOrg.number} ${rowOrg.short_name}`);
+          th.setAttribute("scope", "row");
+          tr.appendChild(th);
+
+          ORGANS.forEach((colOrg) => {
+            const td = el("td");
+            td.style.textAlign = "center";
+            if (rowOrg.id === colOrg.id) {
+              td.appendChild(el("span", "faint", "—"));
+            } else {
+              const count = (ORGAN_MATRIX[rowOrg.id] && ORGAN_MATRIX[rowOrg.id][colOrg.id]) || 0;
+              if (!count) {
+                td.appendChild(el("span", "faint mono", "0"));
+              } else {
+                const rule = findAuditRule(rowOrg.id, colOrg.id);
+                const status = rule ? rule.eval_status : "allowed";
+                const isSelected = Boolean(
+                  STATE.selectedMatrixCell &&
+                  STATE.selectedMatrixCell.source === rowOrg.id &&
+                  STATE.selectedMatrixCell.target === colOrg.id
+                );
+                const btn = el("button", "matrix-cell-btn", String(count));
+                btn.type = "button";
+                btn.dataset.status = status;
+                btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+                btn.title = `${rowOrg.short_name} → ${colOrg.short_name}：${count} 对跨部件文件引用（点击展开明细）`;
+                btn.addEventListener("click", () => {
+                  if (isSelected) STATE.selectedMatrixCell = null;
+                  else STATE.selectedMatrixCell = { source: rowOrg.id, target: colOrg.id };
+                  renderAuditSection();
+                });
+                td.appendChild(btn);
+              }
+            }
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        matHost.appendChild(wrap);
+
+        // Selected matrix cell detail drawer
+        const detailBox = document.getElementById("matrix-cell-detail");
+        detailBox.replaceChildren();
+        if (STATE.selectedMatrixCell) {
+          const { source, target } = STATE.selectedMatrixCell;
+          const srcOrg = ORGAN_BY_ID[source];
+          const tgtOrg = ORGAN_BY_ID[target];
+          const pairs = CROSS_EDGES.filter((e) => e.source_organ === source && e.target_organ === target);
+          const rule = findAuditRule(source, target);
+
+          detailBox.hidden = false;
+          const dHead = el("div", "row-between");
+          const dLeft = el("div", "row-inline");
+          dLeft.append(
+            el("strong", "", `矩阵明细：#${srcOrg ? srcOrg.number : "?"} ${srcOrg ? srcOrg.short_name : source} → #${tgtOrg ? tgtOrg.number : "?"} ${tgtOrg ? tgtOrg.short_name : target}`),
+            el("span", "badge", `${pairs.length} 对文件引用`)
+          );
+          if (rule) {
+            const meta = auditStatusMeta(rule.eval_status);
+            dLeft.appendChild(el("span", `badge ${meta.cls}`, meta.label));
+          }
+          const closeBtn = el("button", "btn-quiet no-print", "收起明细 ✕");
+          closeBtn.type = "button";
+          closeBtn.addEventListener("click", () => {
+            STATE.selectedMatrixCell = null;
+            renderAuditSection();
+          });
+          dHead.append(dLeft, closeBtn);
+          detailBox.appendChild(dHead);
+
+          if (!pairs.length) {
+            detailBox.appendChild(el("div", "muted", "未记录具体跨文件边明细。"));
+          } else {
+            pairs.forEach((e) => {
+              const row = el("div", "sheet-inset stack-sm");
+              row.style.gap = "4px";
+              const rTop = el("div", "row-inline");
+              const b1 = el("button", "link-chip", e.source_file);
+              b1.type = "button";
+              b1.addEventListener("click", () => locateInIndex(e.source_file, null));
+              const b2 = el("button", "link-chip", e.target_file);
+              b2.type = "button";
+              b2.addEventListener("click", () => locateInIndex(e.target_file, null));
+              rTop.append(b1, el("span", "muted mono", "→"), b2);
+              row.appendChild(rTop);
+              if (e.imports && e.imports.length) {
+                const imp = el("div", "muted mono", `imports: ${e.imports.join(", ")}`);
+                imp.style.fontSize = "11.5px";
+                row.appendChild(imp);
+              }
+              detailBox.appendChild(row);
+            });
+          }
+        } else {
+          detailBox.hidden = true;
+        }
+
+        // Audit rule filter chips
+        const filterHost = document.getElementById("audit-filter-chips");
+        filterHost.replaceChildren();
+        const fDefs = [
+          { id: "all", label: `全部规则 (${AUDIT_RULES.length})` },
+          { id: "violation", label: `违规 (${violationCount})` },
+          { id: "watch", label: `需关注 (${watchCount})` },
+          { id: "pass", label: `已通过 (${AUDIT_RULES.length - violationCount - watchCount})` },
+        ];
+        fDefs.forEach((fd) => {
+          const btn = el("button", "chip", fd.label);
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", STATE.auditFilter === fd.id ? "true" : "false");
+          btn.addEventListener("click", () => {
+            STATE.auditFilter = fd.id;
+            renderAuditSection();
+          });
+          filterHost.appendChild(btn);
+        });
+
+        // Audit rules cards ordered by severity
+        const rulesHost = document.getElementById("audit-rules-host");
+        rulesHost.replaceChildren();
+        const sevOrder = { violation: 0, watch: 1, pass: 2, resolved: 3, allowed: 4 };
+        const filteredRules = [...AUDIT_RULES]
+          .filter((r) => {
+            if (STATE.auditFilter === "all") return true;
+            if (STATE.auditFilter === "violation") return r.eval_status === "violation";
+            if (STATE.auditFilter === "watch") return r.eval_status === "watch";
+            return r.eval_status !== "violation" && r.eval_status !== "watch";
+          })
+          .sort((a, b) => (sevOrder[a.eval_status] ?? 9) - (sevOrder[b.eval_status] ?? 9));
+
+        if (!filteredRules.length) {
+          rulesHost.appendChild(el("div", "sheet muted", "当前筛选条件下无架构边界审计规则。"));
+          return;
+        }
+
+        filteredRules.forEach((r) => {
+          const srcOrg = ORGAN_BY_ID[r.source];
+          const tgtOrg = ORGAN_BY_ID[r.target];
+          const meta = auditStatusMeta(r.eval_status);
+
+          const card = el("div", "audit-rule-card");
+          card.dataset.eval = r.eval_status;
+
+          const top = el("div", "row-between");
+          const left = el("div", "row-inline");
+          left.append(
+            el("span", `badge ${meta.cls}`, meta.label),
+            el("strong", "mono", `${srcOrg ? `#${srcOrg.number} ${srcOrg.short_name}` : r.source} → ${tgtOrg ? `#${tgtOrg.number} ${tgtOrg.short_name}` : r.target}`)
+          );
+          const right = el("div", "row-inline");
+          right.append(
+            el("span", "badge", `规则策略: ${r.rule_status}`),
+            el("span", "badge", `实测 ${r.edge_count ?? (r.edges || []).length} 对`),
+            el("span", "mono faint", r.id)
+          );
+          top.append(left, right);
+          card.appendChild(top);
+
+          if (r.rationale) {
+            const rat = el("div");
+            rat.style.fontSize = "12.5px";
+            rat.append(el("strong", "", "架构判断依据："), el("span", "muted", r.rationale));
+            card.appendChild(rat);
+          }
+
+          if (r.recommendation) {
+            const rec = el("div", "sheet-inset");
+            rec.style.fontSize = "12.5px";
+            rec.append(el("strong", "", "优化建议："), el("span", "", r.recommendation));
+            card.appendChild(rec);
+          }
+
+          const edges = r.edges || [];
+          if (edges.length) {
+            const det = el("details", "paper-details");
+            if (r.eval_status === "violation" || r.eval_status === "watch") det.open = true;
+            const sum = el("summary");
+            sum.append(
+              el("span", "", `展开实测跨文件引用（${edges.length} 对）`),
+              el("span", "muted mono", "点击路径跳转索引")
+            );
+            const body = el("div", "details-body stack-sm");
+            edges.forEach((e) => {
+              const row = el("div", "row-between");
+              row.style.cssText = "padding:5px 8px; background:var(--paper-bg); border:1px solid var(--rule); border-radius:3px; font-size:12px;";
+              const pair = el("div", "row-inline");
+              const b1 = el("button", "link-chip", e.source_file);
+              b1.type = "button";
+              b1.addEventListener("click", () => locateInIndex(e.source_file, null));
+              const b2 = el("button", "link-chip", e.target_file);
+              b2.type = "button";
+              b2.addEventListener("click", () => locateInIndex(e.target_file, null));
+              pair.append(b1, el("span", "muted mono", "→"), b2);
+              const impText = (e.imports && e.imports.length) ? `via ${e.imports.join(", ")}` : "";
+              row.append(pair, el("span", "mono faint", impText));
+              body.appendChild(row);
+            });
+            det.append(sum, body);
+            card.appendChild(det);
+          }
+
+          rulesHost.appendChild(card);
+        });
+      }
+
+      /* =====================================================================
+         12. Initial Render
+         ===================================================================== */
+      renderTelemetry();
+      renderArchitectureDiagram();
+      renderSelectedEdgesPanel();
+      renderOrganInspector();
+      buildLocatorOrganChips();
+      renderLocator();
+      renderLifelinePills();
+      renderLifelineView();
+      renderStorageDiagram();
+      renderStorageTable();
+      renderAuditSection();
+    })();
+  </script>
+</body>
+</html>

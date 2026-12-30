@@ -1,0 +1,772 @@
+version: 2
+title: Praxis · 活体架构手册
+subtitle: 极简纸质技术手册与活体源码索引：一眼看清 5 个核心组件、4 条运行生命线、3 层主权存储与跨层依赖审计，快速定位每个组件与接口的具体实现。
+
+organs:
+  - id: shell
+    number: 1
+    layer: 1
+    name: 交互壳与常驻总机（Channel & Daemon Bus）
+    short_name: 交互总机
+    subtitle: 进出通道 · 跨端接力 · 全双工打断
+    tagline: 一个单实例本机常驻 Daemon 做总机，统一接管电脑 CLI 与手机 E2EE PWA（经云端零知识 Rust Relay），负责鉴权、主对话/Worker 焦点切换、打断转向与跨端 Handoff。
+    is_foundation: false
+    tags:
+      - CLI / TUI
+      - PWA ↔ Rust Relay ↔ E2EE
+      - Daemon IPC
+      - ChannelRouter
+    owned_globs:
+      - src/praxis/cli.py
+      - src/praxis/runtime/**/*.py
+      - src/praxis/channels/**/*.py
+      - src/praxis/mobile/**/*.py
+      - relay-rs/src/**/*.rs
+      - pwa/*.js
+      - pwa/*.html
+      - pwa/*.css
+    pseudocode: |
+      // 进程永驻后台，像总机一样统一承接一切终端输入
+      loop_forever(daemon):
+        envelope = recv_from(LocalCLI | MobileE2EE_PWA)
+        verify_role_and_owner(envelope.meta)      // 角色级 IPC 令牌，防越权
+
+        if envelope.is_new_chat() && active_stream:
+          cancel(active_stream)                   // 全双工抢占打断
+
+        if focus == "worker:<id>":
+          relay_to_worker(envelope)               // 电脑/手机均可直连或 Handoff
+        else:
+          stream_to_client(brain.handle(envelope))// 首字 0ms 直出 + 30ms 微批
+    inputs: 用户文字/附件/斜杠命令、设备 E2EE 配对握手、跨端 /handoff 与 /focus 指令
+    outputs: 实时流式文本与思考字数、工具调用反馈、主动决策卡广播、加密历史同步（history_sync）
+    interfaces:
+      - name: PraxisDaemon.serve
+        kind: entrypoint
+        file: src/praxis/runtime/daemon.py
+        symbol: PraxisDaemon.serve
+        summary: 单实例常驻守护进程主循环，统一承接 IPC 请求、事件广播、定时巡检与空闲沉淀。
+      - name: ChannelRouter
+        kind: pipeline
+        file: src/praxis/channels/router.py
+        symbol: ChannelRouter
+        summary: 维护主对话与 Worker 焦点切换、唯一前缀 ID 解析及跨端 Handoff 状态。
+      - name: AsyncIpcServer
+        kind: guard
+        file: src/praxis/runtime/transport.py
+        symbol: AsyncIpcServer
+        summary: 本机命名管道 / Unix Socket 异步 IPC 服务端，执行角色级令牌鉴权。
+      - name: MobileE2EEGateway
+        kind: pipeline
+        file: src/praxis/mobile/gateway.py
+        symbol: MobileE2EEGateway
+        summary: 宿主机端到端加密网关，负责设备配对握手、抢占取消与首字 0ms 流式推泵。
+      - name: CliChannel.run_repl
+        kind: entrypoint
+        file: src/praxis/channels/cli_channel.py
+        symbol: CliChannel.run_repl
+        summary: 电脑端交互式终端通道主循环，承接斜杠命令、实时渲染与审批确认。
+    module_groups:
+      - title: 常驻守护进程与 IPC
+        files:
+          - src/praxis/runtime/daemon.py
+          - src/praxis/runtime/client.py
+          - src/praxis/runtime/transport.py
+          - src/praxis/runtime/cli_attach.py
+        role: 单实例常驻进程、Windows 命名管道 / Unix Socket 鉴权通信、定时巡检与空闲自动沉淀
+      - title: 统一信封路由与多端接力
+        files:
+          - src/praxis/channels/router.py
+          - src/praxis/channels/cli_channel.py
+          - src/praxis/channels/bridge.py
+        role: 主对话与 Worker 焦点切换、跨端 Handoff 接力、远程桥接鉴权
+      - title: 手机端零知识 E2EE 终端链路
+        files:
+          - src/praxis/mobile/gateway.py
+          - src/praxis/mobile/crypto.py
+          - src/praxis/mobile/store.py
+          - relay-rs/src/main.rs
+          - pwa/app.js
+          - pwa/crypto.js
+        role: P-256 ECDSA + 临时 ECDH + HKDF + AES-256-GCM 端到端加密网关、云端 Rust 盲中继与 Android PWA
+      - title: 命令行总入口
+        files:
+          - src/praxis/cli.py
+        role: praxis start/stop/chat/status/device/model/map 等全部 CLI 子命令入口
+
+  - id: brain
+    number: 2
+    layer: 2
+    name: 幕僚长主脑与主动循环（Kernel Brain, Sources & Decisions）
+    short_name: 幕僚主脑
+    subtitle: 流式思考 · 信号感知 · 有用且必要的主动决策
+    tagline: 平时是带精简 L1 黑板的低延迟幕僚长对话引擎；后台定时拉取外部信息源，经确定性降噪与“有用 × 必要”双漏斗后主动推出决策卡。
+    is_foundation: false
+    tags:
+      - ChatEngine
+      - Sources Pipeline
+      - Decision Recommender
+    owned_globs:
+      - src/praxis/chat.py
+      - src/praxis/sources/**/*.py
+      - src/praxis/decisions/**/*.py
+    pseudocode: |
+      // 被动线：单条无界连续流（随时可打断保留现场）
+      fn handle_chat(user_text):
+        ctx = memory.pack_prefix(L1_blackboard, principles)
+        reply = model.stream(ctx + history + user_text, tools=readonly_tools)
+        if reply.has_tool_calls():
+          results = parallel_gather(reply.tool_calls) // 并行查 Wiki/Log/态势
+          return model.stream(..., results)
+        on_cancel: save_partial_reply("[已由用户打断]")
+
+      // 主动线：后台静默采集 → 双漏斗筛选 → 推决策卡
+      fn on_scheduler_tick():
+        signals = sources.sync_all()                  // Git / 命令 / 外部采集器
+        cards   = decisions.recommend(signals, L1)    // 必须同时满足“有用 + 必要”
+        broadcast(cards)
+    inputs: 用户实时对话、后台定时心跳、本地与外部信息源原始事件
+    outputs: 流式回答、只读查证工具调用、可执行决策卡（DecisionCard）、Worker 派发指令
+    interfaces:
+      - name: ChatEngine.send_user_message
+        kind: entrypoint
+        file: src/praxis/chat.py
+        symbol: ChatEngine.send_user_message
+        summary: 无会话连续流对话入口，驱动流式回答、多只读工具并行查证与打断现场保存。
+      - name: ChatEngine.flush_epoch
+        kind: pipeline
+        file: src/praxis/chat.py
+        symbol: ChatEngine.flush_epoch
+        summary: 将当前活跃物理 Epoch 结算为 EpochDigest 并平滑开启下一 Epoch。
+      - name: SourceAdapter
+        kind: contract
+        file: src/praxis/sources/base.py
+        symbol: SourceAdapter
+        summary: 可插拔单向信息源抽象契约，约束本地与外部采集器的 pull 拉取语义。
+      - name: SourcePipeline.sync_all
+        kind: pipeline
+        file: src/praxis/sources/pipeline.py
+        symbol: SourcePipeline.sync_all
+        summary: 驱动全部已注册信息源拉取、0-LLM 确定性去重降噪并标准化落入 L2 日志。
+      - name: DecisionRecommender.recommend
+        kind: pipeline
+        file: src/praxis/decisions/recommender.py
+        symbol: DecisionRecommender.recommend
+        summary: 结合 L1 活跃黑板与自治边界执行“有用 × 必要”双漏斗，生成可执行决策卡。
+    module_groups:
+      - title: 连续流主脑引擎
+        files:
+          - src/praxis/chat.py
+        role: 无会话连续流对话循环、多工具并行执行、打断半句上下文保留、Epoch 结算与历史快照
+      - title: 可插拔信息源管道（Source）
+        files:
+          - src/praxis/sources/pipeline.py
+          - src/praxis/sources/base.py
+          - src/praxis/sources/local_git.py
+          - src/praxis/sources/command.py
+          - src/praxis/sources/worker_source.py
+        role: 统一采集本地仓库变化、命令与外部采集器，前置降噪后生成标准 Signal
+      - title: 主动决策与边界校准（Decision）
+        files:
+          - src/praxis/decisions/recommender.py
+          - src/praxis/decisions/boundary.py
+          - src/praxis/decisions/executor.py
+          - src/praxis/decisions/store.py
+        role: “有用 × 必要”双漏斗推荐、自治边界判定、用户拍板后的受控执行与卡片持久化
+
+  - id: workers
+    number: 3
+    layer: 2
+    name: 手脚执行器与隔离沙箱（Executors & Sandboxes）
+    short_name: 隔离手脚
+    subtitle: 独立 Worktree · 净化环境 · 审阅后合并
+    tagline: 主脑坚持只读边界，所有写代码、联网调研、外部 CLI 均外包给隔离 Worker，在独立 git worktree 与净化环境里运行，产出的改动等你 /diff 与 /merge 放行。
+    is_foundation: false
+    tags:
+      - Dispatcher / Runner
+      - Git Worktree Sandbox
+      - External CLI Adapters
+    owned_globs:
+      - src/praxis/workers/**/*.py
+    pseudocode: |
+      // 外包执行：建隔离工位 → 净环境跑任务 → 等人审合并
+      fn dispatch_worker(spec):
+        backend = registry.select_and_verify(spec.kind) // 版本与能力定期建档复验
+        wt  = sandbox.create_git_worktree(task_id)      // 独立分支 praxis/<task_id>
+        env = sandbox.sanitize_env()                    // 零密钥、零 00-Me 私域注入
+
+        if worker_needs_extra_privilege():
+          gatekeeper.request_jit_lease(owner_approve)   // 提权必走审批租约
+
+        result = runner.execute(backend, wt, env)
+        return diff_summary(wt)                         // 合并前由你审阅确认
+    inputs: 结构化任务单（WorkerInvocation）、时间/费用预算上限、直连追问消息
+    outputs: 隔离 worktree 代码变更、联网调研报告（标记 external_untrusted）、执行遥测与检查点
+    interfaces:
+      - name: build_dispatch_plan
+        kind: entrypoint
+        file: src/praxis/workers/dispatcher.py
+        symbol: build_dispatch_plan
+        summary: 按任务目标、工作空间与预算生成结构化 Worker 派发计划单。
+      - name: WorkerRunner.run
+        kind: pipeline
+        file: src/praxis/workers/runner.py
+        symbol: WorkerRunner.run
+        summary: 管理隔离 Worker 全生命周期执行、超时/费用守卫、检查点与 Exit Hook 归流。
+      - name: prepare_worktree_native
+        kind: guard
+        file: src/praxis/workers/sandbox.py
+        symbol: prepare_worktree_native
+        summary: 在受控目录创建独立 praxis/<task_id> git worktree 沙箱并净化环境防私域泄漏。
+      - name: merge_worktree
+        kind: guard
+        file: src/praxis/workers/worktree_ops.py
+        symbol: merge_worktree
+        summary: 经人工 /diff 审阅后将受管 worktree 分支安全合并回目标主干。
+      - name: ExternalBackendAdapter
+        kind: contract
+        file: src/praxis/workers/adapters/base.py
+        symbol: ExternalBackendAdapter
+        summary: 外部 CLI 执行器适配契约，定义版本探针、能力建档、策略编译与拒权检测。
+    module_groups:
+      - title: 任务编排与生命周期执行
+        files:
+          - src/praxis/workers/dispatcher.py
+          - src/praxis/workers/runner.py
+          - src/praxis/workers/checkpoints.py
+          - src/praxis/workers/bottlenecks.py
+        role: 任务派发、超时与预算守卫、暂停检查点恢复及瓶颈遥测统计
+      - title: 沙箱与 Git Worktree 安全操作
+        files:
+          - src/praxis/workers/sandbox.py
+          - src/praxis/workers/worktree_ops.py
+          - src/praxis/workers/spaces.py
+        role: 独立 worktree 隔离、环境变量净化、防盘符逃逸与受管分支安全 diff/merge/清理
+      - title: 内建角色与外部 CLI 适配
+        files:
+          - src/praxis/workers/registry.py
+          - src/praxis/workers/inhouse.py
+          - src/praxis/workers/web.py
+          - src/praxis/workers/external_cli.py
+          - src/praxis/workers/skills.py
+          - src/praxis/workers/adapters/base.py
+          - src/praxis/workers/adapters/generic.py
+          - src/praxis/workers/adapters/mimocode.py
+        role: 外部执行器注册建档与版本复验、只读调研/红军角色、Skill 模板加载与 MiMoCode 适配
+
+  - id: memory
+    number: 4
+    layer: 3
+    name: 记忆与主权存储层（L2 WAL → L1 黑板 → L3 真值）
+    short_name: 记忆沉淀
+    subtitle: 纯文本主权 · 自动归档 · 三层漏斗自进化
+    tagline: 坚持纯文本 + Git 事实源：原始事件实时写入不可变流水（L2），空闲 30 分钟或跨天自动封箱并投影到轻量活跃黑板（L1），再经蒸馏与策展反哺长期知识库（L3）与技能。
+    is_foundation: false
+    tags:
+      - L2 PersonalLog (WAL)
+      - L1 active-state.yaml
+      - L3 PersonalWiki
+      - SkillCurator
+    owned_globs:
+      - src/praxis/memory/**/*.py
+      - src/praxis/storage/**/*.py
+    pseudocode: |
+      // 零按钮自动沉淀三层漏斗
+      every_turn:
+        L2_log.append_immutable(turn)            // 1. 原始事实只追加不覆写（WAL）
+
+      on_idle_30m_or_cross_day():
+        digest = summarize_epoch(recent_turns)   // 2. 自动结算 EpochDigest
+        L1_blackboard = projector.reduce(digest) // 3. 归约进轻量 active-state.yaml
+
+      on_distill():
+        wiki_patches  = distiller.extract(L2)    // 4. 提炼 L3 Wiki 补丁 → 必走审批门
+        skill_patches = curator.evolve(telemetry)// 5. Tier1 低风险自治报备，Tier2 必审批
+    inputs: 对话轮次、外部 Signal 事件、Worker 执行产出与遥测
+    outputs: 开机即载的 L1 精简上下文、移动端历史快照、待审 L3 Wiki 补丁与 Skill 进化提案
+    interfaces:
+      - name: pack_main_epoch_prefix
+        kind: pipeline
+        file: src/praxis/memory/context_packer.py
+        symbol: pack_main_epoch_prefix
+        summary: 拼装稳定不变的系统前缀与精简 L1 黑板视图，保障活跃 Epoch 的 KV-Cache 命中。
+      - name: Projector.project_incremental
+        kind: pipeline
+        file: src/praxis/memory/projector.py
+        symbol: Projector.project_incremental
+        summary: 将新增 EpochDigest 与事件增量归约投影进轻量 L1 active-state.yaml。
+      - name: Distiller.run_distill
+        kind: pipeline
+        file: src/praxis/memory/distiller.py
+        symbol: Distiller.run_distill
+        summary: 从 L2 原始流水提炼长期认知候选项与冲突检测，生成待审 L3 Wiki 补丁。
+      - name: LogStore.append
+        kind: storage
+        file: src/praxis/storage/log_store.py
+        symbol: LogStore.append
+        summary: L2 不可变事件流水（WAL）只追加落盘入口，内置敏感信息守卫与原子写保护。
+      - name: WikiReader.load_resident_files
+        kind: storage
+        file: src/praxis/storage/wiki_reader.py
+        symbol: WikiReader.load_resident_files
+        summary: 严格只读加载 L3 PersonalWiki 常驻认知文档，与写路径物理隔离。
+    module_groups:
+      - title: 记忆打包、投影与蒸馏引擎
+        files:
+          - src/praxis/memory/context_packer.py
+          - src/praxis/memory/projector.py
+          - src/praxis/memory/reducer.py
+          - src/praxis/memory/distiller.py
+          - src/praxis/memory/skill_curator.py
+        role: 系统前缀与 L1 打包、增量投影归约、长期知识蒸馏以及三层分级技能自进化
+      - title: 纯文本存储与派生检索缓存
+        files:
+          - src/praxis/storage/log_store.py
+          - src/praxis/storage/state_store.py
+          - src/praxis/storage/wiki_reader.py
+          - src/praxis/storage/index_db.py
+          - src/praxis/storage/blobs.py
+        role: L2 追加日志、L1 状态读写、L3 PersonalWiki 只读读取、可重建 SQLite 索引与附件存储
+      - title: 落盘原子性与宿主安全原语
+        files:
+          - src/praxis/storage/atomic.py
+          - src/praxis/storage/path_guard.py
+          - src/praxis/storage/host_security.py
+        role: 原子写入、路径穿越拦截、Windows DPAPI 加密与 NTFS ACL 权限加固
+
+  - id: foundation
+    number: 5
+    layer: 4
+    name: 双横切底座：安全门禁 + 可插拔模型平面
+    short_name: 安全与模型底座
+    subtitle: 贯穿全局的红线守卫与算力插座
+    tagline: 两个业务无关的底层基座：Gatekeeper 用污点追踪、HMAC 审批票据与可回查 JIT 租约死守安全底线；Model Plane 统一插拔 4 类云端/本地模型、隔离密钥并复用长连接池。
+    is_foundation: true
+    tags:
+      - Gatekeeper / HMAC / Leases
+      - ModelRouter / 4 Adapters
+      - 13 Strict Schemas
+      - ArchMap
+    owned_globs:
+      - src/praxis/__init__.py
+      - src/praxis/config.py
+      - src/praxis/errors.py
+      - src/praxis/archmap.py
+      - src/praxis/schemas/**/*.py
+      - src/praxis/gatekeeper/**/*.py
+      - src/praxis/models/**/*.py
+      - src/praxis/llm/**/*.py
+    pseudocode: |
+      // 底座 A：安全门禁（Fail-Closed，代码硬锁死）
+      fn guard_sensitive_action(action, taint):
+        if taint == EXTERNAL_UNTRUSTED:
+          require_human_approval(action)        // 外部污点绝不能免审触碰高危动作
+        ticket = sign_hmac(action_payload)      // 防本地篡改伪造审批与租约
+        wait_until_owner_approves(ticket)
+
+      // 底座 B：可插拔模型平面（算力自由替换）
+      fn call_model(role, messages):
+        profile = router.resolve(role)          // chat / projector / distiller 独立配置
+        key     = secrets.resolve(profile)      // DPAPI / .env 隔离，绝不进子进程 env
+        client  = keepalive_pool.get(profile)   // 复用 TCP/TLS + 透传 extra_body
+        return adapter[profile.provider].send(client, key, messages)
+    inputs: 所有高危变更/提权申请（Gatekeeper）；所有 LLM 推理请求（Model Plane）
+    outputs: 经 HMAC 签名校验的审批/租约凭证；统一格式的流式文本与严格 JSON 结构化输出
+    interfaces:
+      - name: evaluate_policy
+        kind: guard
+        file: src/praxis/gatekeeper/policy.py
+        symbol: evaluate_policy
+        summary: 确定性安全策略判定引擎，强制执行污点单调传播与 fail-closed 高危拦截。
+      - name: ApprovalQueue.approve
+        kind: guard
+        file: src/praxis/gatekeeper/approvals.py
+        symbol: ApprovalQueue.approve
+        summary: 校验 HMAC 审批票据完整性后原子放行，并调度已注册补丁执行器落地。
+      - name: CapabilityLeaseStore.has_active_lease
+        kind: guard
+        file: src/praxis/gatekeeper/leases.py
+        symbol: CapabilityLeaseStore.has_active_lease
+        summary: 消费侧强制回查短期 JIT 提权租约及其关联审批票据的有效性与真伪。
+      - name: ModelRouter.chat_turn
+        kind: entrypoint
+        file: src/praxis/models/router.py
+        symbol: ModelRouter.chat_turn
+        summary: 按角色路由解析模型配置、隔离解析 API Key 并经 Keep-Alive 连接池调度推理。
+      - name: ChannelInboundEnvelope
+        kind: contract
+        file: src/praxis/schemas/channel.py
+        symbol: ChannelInboundEnvelope
+        summary: 跨端统一入站事件强类型契约，承载对话、决策拍板、Worker 中继与控制动作。
+    module_groups:
+      - title: 确定性安全门禁（Gatekeeper）
+        files:
+          - src/praxis/gatekeeper/policy.py
+          - src/praxis/gatekeeper/approvals.py
+          - src/praxis/gatekeeper/leases.py
+          - src/praxis/gatekeeper/wiki_patcher.py
+          - src/praxis/gatekeeper/skill_patcher.py
+        role: 污点传播策略、HMAC 签名审批队列、可回查 JIT 能力租约及审批后补丁执行器
+      - title: 可插拔模型平面（Model Plane）
+        files:
+          - src/praxis/models/router.py
+          - src/praxis/models/registry.py
+          - src/praxis/models/adapters.py
+          - src/praxis/models/secrets.py
+          - src/praxis/llm/client.py
+        role: OpenAI-Compat / Anthropic / Gemini / Ollama 原生适配器、角色路由、长连接池、extra_body 与密钥隔离
+      - title: 全局强类型契约、配置与活图谱
+        files:
+          - src/praxis/config.py
+          - src/praxis/errors.py
+          - src/praxis/archmap.py
+          - src/praxis/schemas/channel.py
+          - src/praxis/schemas/model.py
+          - src/praxis/schemas/worker.py
+          - src/praxis/schemas/approval.py
+          - src/praxis/schemas/mobile.py
+        role: 13 份严格 Pydantic 契约、配置加载与本活架构视图的扫描/校验/渲染引擎
+
+topology_edges:
+  - source: shell
+    target: brain
+    label: 统一信封 ChannelInboundEnvelope / 流式文本与决策卡
+    direction: bidirectional
+    kind: primary
+  - source: shell
+    target: workers
+    label: /focus 与 /handoff 跨端 Worker 直连中继
+    direction: bidirectional
+    kind: primary
+  - source: brain
+    target: workers
+    label: 派发任务单 WorkerInvocation 与预算上限
+    direction: forward
+    kind: primary
+  - source: brain
+    target: memory
+    label: 加载 L1 黑板 / 写 L2 WAL / 只读查 L3 Wiki
+    direction: bidirectional
+    kind: data
+  - source: workers
+    target: memory
+    label: Exit Hook 归流产出与执行遥测进 L2
+    direction: forward
+    kind: data
+  - source: shell
+    target: foundation
+    label: IPC 角色鉴权 / 配置与强类型契约
+    direction: forward
+    kind: governance
+  - source: brain
+    target: foundation
+    label: 模型路由推理 / 污点与审批门禁
+    direction: forward
+    kind: governance
+  - source: workers
+    target: foundation
+    label: JIT 提权租约校验 / 沙箱策略守卫
+    direction: forward
+    kind: governance
+  - source: memory
+    target: foundation
+    label: L3 Wiki 与 Skill 进化提案走审批门
+    direction: forward
+    kind: governance
+
+boundary_rules:
+  - id: no_brain_to_shell
+    source: brain
+    target: shell
+    status: forbidden
+    rationale: 主脑严禁反向依赖交互通道层；原 chat.py 历史兼容入口已迁移回 channels/cli_channel.py 彻底解耦。
+    recommendation: 保持主脑仅依赖 schemas/channel.py 契约，所有终端交互逻辑保留在 channels/ 与 runtime/。
+  - id: no_workers_to_shell
+    source: workers
+    target: shell
+    status: forbidden
+    rationale: 隔离执行器严禁直接耦合终端交互壳，须经主脑派发并通过通道路由器中继。
+    recommendation: 执行器仅回传结构化状态与产出事件，跨端交互统一由 ChannelRouter 中继。
+  - id: no_memory_to_shell
+    source: memory
+    target: shell
+    status: forbidden
+    rationale: 记忆与主权存储层须保持纯内核语义，绝不依赖终端或守护进程总线。
+    recommendation: 记忆投影、蒸馏与存储仅通过返回值或事件记录向上层汇报，不反向调用终端。
+  - id: no_foundation_to_shell
+    source: foundation
+    target: shell
+    status: forbidden
+    rationale: 横切底座严禁反向依赖交互壳。
+    recommendation: 审批与模型底座仅定义强类型契约与钩子接口，由上层通道注入交互实现。
+  - id: no_foundation_to_brain
+    source: foundation
+    target: brain
+    status: forbidden
+    rationale: 横切底座严禁反向依赖主脑编排逻辑。
+    recommendation: 保持 Gatekeeper 与 Model Plane 业务无关，通过角色路由与策略函数被上层调用。
+  - id: watch_memory_to_workers
+    source: memory
+    target: workers
+    status: watch
+    rationale: blobs.py → sandbox 已完成解耦；当前仍存 context_packer.py / skill_curator.py 引用 workers/skills.py 与 worktree_ops.py，属 Skill 资产模型领域归属漂移。
+    recommendation: 将 Skill 资产读写模型抽离出 workers/ 为独立共享层，并让 skill_curator 消费 L2 日志中的 diff 摘要。
+  - id: watch_foundation_to_workers
+    source: foundation
+    target: workers
+    status: watch
+    rationale: gatekeeper/skill_patcher.py 引用 workers/skills.py，系 Skill 资产模型归属漂移的连带依赖。
+    recommendation: 随 Skill 资产模型抽离出 workers/ 自然消除该跨层依赖。
+  - id: watch_foundation_to_memory
+    source: foundation
+    target: memory
+    status: watch
+    rationale: 两类成因：① atomic/path_guard/host_security 实质为零业务宿主安全原语却归属 memory，且 schemas/telemetry.py 夹带 file_lock I/O；② gatekeeper 写 L2 不可变审计日志属安全必要依赖，但与纯契约底座混装。
+    recommendation: 将宿主原语下沉为底层原语组，抽离 telemetry 持久化逻辑出 schemas/，并显式隔离审批审计写入端口。
+
+lifelines:
+  - id: chat_barge_in
+    title: ① 对话与全双工打断转向
+    summary: 你在手机发一句话，看到回复偏题时不等说完直接发新消息抢占转向。
+    steps:
+      - organ: shell
+        code: '1. pwa.send({ op: "chat", text }) // AES-256-GCM 加密发往云端盲中继'
+        explain: 手机端用本次会话密钥把消息加密成密文帧，经云端 Rust Relay 盲转发（云端看不到任何明文）。若在流式输出途中直接再点发送，旧气泡立刻标为 [已打断转向]。
+        files:
+          - pwa/app.js
+          - relay-rs/src/main.rs
+        guard: E2EE 端到端加密
+      - organ: shell
+        code: '2. gateway.preempt_if_active() && ipc.forward(envelope)'
+        explain: 宿主机 E2EE 网关解密后，若检测到上一轮回复还在生成，立刻 0ms 停泵并向 Daemon 发送 cancel_request，再把新信封经本机 IPC 交给 ChannelRouter。
+        files:
+          - src/praxis/mobile/gateway.py
+          - src/praxis/runtime/daemon.py
+          - src/praxis/channels/router.py
+        symbol: MobileE2EEGateway.handle_relay_message
+        guard: 角色级 IPC 鉴权
+      - organ: brain
+        code: '3. brain.on_cancel(): save_partial("[已由用户打断]"); start_new_turn()'
+        explain: ChatEngine 捕获取消信号，把已吐出的半句回复保存进历史并维持合法对话交替，随即拼装精简 L1 黑板前缀，开启新一轮思考。
+        files:
+          - src/praxis/chat.py
+          - src/praxis/memory/context_packer.py
+        symbol: ChatEngine.send_user_message
+      - organ: foundation
+        code: '4. model_plane.stream(keepalive_pool, extra_body)'
+        explain: ModelRouter 按 chat 角色解析模型配置，从隔离密钥库取 Key，复用 Keep-Alive 长连接池发包（若配置了 thinking=disabled 则跳过长思考直出首字）。
+        files:
+          - src/praxis/models/router.py
+          - src/praxis/models/adapters.py
+          - src/praxis/models/secrets.py
+        symbol: ModelRouter.chat_turn
+        guard: 密钥隔离 (DPAPI / .env)
+      - organ: brain
+        code: '5. if need_lookup: asyncio.gather(read_wiki, search_log)'
+        explain: 日常对话和 L1 已覆盖内容直接作答不空跑工具；若确需多处查证，一轮内并行执行多个只读工具，拒绝串行干等。
+        files:
+          - src/praxis/chat.py
+          - src/praxis/storage/wiki_reader.py
+          - src/praxis/storage/index_db.py
+        symbol: ChatEngine.active_tools
+        guard: PersonalWiki 严格只读
+      - organ: shell
+        code: '6. gateway.pump(first_token=0ms, batch=30ms) -> pwa.render()'
+        explain: 首字 0ms 立刻加密推回手机上屏，后续高频 token 按 30ms 微批合并加密推送，兼顾极低首字时延与网络效率。
+        files:
+          - src/praxis/mobile/gateway.py
+          - pwa/app.js
+        symbol: MobileE2EEGateway.run_forever
+
+  - id: proactive_decision
+    title: ② 感知信号与主动决策
+    summary: 后台静默观察本地与外部变化，只把同时满足“有用 × 必要”的事项整理成决策卡推给你。
+    steps:
+      - organ: shell
+        code: '1. daemon.scheduler_tick() // 常驻后台周期唤醒'
+        explain: PraxisDaemon 即使你未打开终端也在后台定时触发巡检心跳（同时顺带检查空闲记忆沉淀）。
+        files:
+          - src/praxis/runtime/daemon.py
+        symbol: PraxisDaemon.run_scheduled_tick
+      - organ: brain
+        code: '2. signals = sources.sync_all() // 统一异构输入口径'
+        explain: SourcePipeline 驱动已注册的信息源（本地 Git 变更、自定义命令、外部 Worker 采集器），先做 0-LLM 前置降噪，再写成标准 Signal 落入 L2 日志。
+        files:
+          - src/praxis/sources/pipeline.py
+          - src/praxis/sources/local_git.py
+          - src/praxis/sources/worker_source.py
+        symbol: SourcePipeline.sync_all
+        guard: 外部信号标为 external_untrusted
+      - organ: brain
+        code: '3. cards = decisions.recommend(signals, L1_blackboard)'
+        explain: DecisionRecommender 结合你的 L1 活跃黑板、工作习惯与自主边界，只挑出同时满足“有用”和“必要”的拐点，生成离散选项决策卡。
+        files:
+          - src/praxis/decisions/recommender.py
+          - src/praxis/decisions/boundary.py
+        symbol: DecisionRecommender.recommend
+      - organ: shell
+        code: '4. daemon.broadcast(DecisionCardEvent) // 推给在线终端'
+        explain: 新决策卡由总机广播给在线的电脑或手机端，你在手机上就能直接拍板同意、拒绝或延后。
+        files:
+          - src/praxis/runtime/daemon.py
+          - src/praxis/mobile/gateway.py
+          - pwa/app.js
+        symbol: PraxisDaemon.broadcast_events
+      - organ: foundation
+        code: '5. on_user_confirm: gatekeeper.check_taint() -> executor.run()'
+        explain: 即便在决策卡上触发执行，凡涉及高危宿主动作或含外部不可信污点，仍强制过 Gatekeeper 审批门，绝不让外部信息借壳越权。
+        files:
+          - src/praxis/decisions/executor.py
+          - src/praxis/gatekeeper/policy.py
+        symbol: DecisionExecutor.respond
+        guard: 污点单调传播 + 审批门
+
+  - id: worker_sandbox_jit
+    title: ③ 派发 Worker 与安全提权
+    summary: 把写代码或联网调研外包给独立执行器，关进隔离沙箱，缺权限时走临时提权审批。
+    steps:
+      - organ: brain
+        code: '1. plan = brain.dispatch(task_spec) // 生成任务单与预算'
+        explain: 主脑产出结构化任务单与预算上限，通过 Dispatcher 选择合适的内建角色或外部已注册 Worker（并检查其版本能力档案是否需复验）。
+        files:
+          - src/praxis/workers/dispatcher.py
+          - src/praxis/workers/registry.py
+        symbol: build_dispatch_plan
+      - organ: workers
+        code: '2. wt = sandbox.prepare_worktree(task_id) // 独立分支 + 净环境'
+        explain: 在受控 worktrees 目录下创建独立 praxis/<task_id> 分支；清空环境变量里的 API Key，且外部 Worker 绝不接收 00-Me 私域上下文。
+        files:
+          - src/praxis/workers/sandbox.py
+          - src/praxis/workers/worktree_ops.py
+        symbol: prepare_worktree_native
+        guard: 路径逃逸与私域隔离
+      - organ: foundation
+        code: '3. if need_extra_cap: lease = gatekeeper.approve_jit()'
+        explain: 若运行中需要额外权限（如联网或跑宿主脚本），生成带 HMAC 签名的审批票据；仅在你批准后铸造短期 JIT 租约，消费侧强制回查票据真伪。
+        files:
+          - src/praxis/gatekeeper/approvals.py
+          - src/praxis/gatekeeper/leases.py
+        symbol: ApprovalQueue.enqueue
+        guard: HMAC 审批票据 + JIT 租约
+      - organ: shell
+        code: '4. optional: /focus worker:<id> 或 /handoff mobile'
+        explain: 随时可把交互焦点切进该 Worker 进行多轮直连对话；出门前一条 /handoff 命令还能把直连会话无损接力到手机端。
+        files:
+          - src/praxis/channels/router.py
+          - src/praxis/runtime/daemon.py
+        symbol: ChannelRouter.handoff_target
+      - organ: workers
+        code: '5. owner_review(/diff) -> safe_merge_and_cleanup(wt)'
+        explain: 任务完成后代码留在隔离分支；经你 /diff 审阅后才合并回主干，清理时仅允许删除 praxis/ 前缀受管分支，保护真实分支不被误删。
+        files:
+          - src/praxis/workers/worktree_ops.py
+        symbol: merge_worktree
+        guard: 受管分支白名单 + 人工合并
+
+  - id: memory_auto_evolution
+    title: ④ 自动沉淀与技能自进化
+    summary: 无需手动点保存，空闲 30 分钟或跨天自动封箱归档，并分风险等级反哺知识库与技能。
+    steps:
+      - organ: memory
+        code: '1. log_store.append(raw_event) // L2 不可变事件流水 (WAL)'
+        explain: 对话轮次、外部信号与 Worker 结果均以只追加方式落盘到 PersonalLog（L2），同步更新可随时重建的 SQLite 检索索引。
+        files:
+          - src/praxis/storage/log_store.py
+          - src/praxis/storage/index_db.py
+        symbol: LogStore.append
+        guard: 原子落盘写保护
+      - organ: shell
+        code: '2. daemon.maybe_auto_flush_idle(30m | cross_day) // 静默封箱'
+        explain: Daemon 定期检查：一旦空闲满 30 分钟或跨自然日，自动把活跃 Epoch 结算为 EpochDigest，同时保留近期衔接轮次，电脑/手机重连可无缝恢复。
+        files:
+          - src/praxis/runtime/daemon.py
+          - src/praxis/chat.py
+        symbol: PraxisDaemon.maybe_auto_flush_idle
+      - organ: memory
+        code: '3. L1_blackboard = projector.reduce(digest) // 更新活跃黑板'
+        explain: Projector 把新摘要增量归约进轻量 active-state.yaml（L1），保持极小 token 体积，启动秒载。
+        files:
+          - src/praxis/memory/projector.py
+          - src/praxis/memory/reducer.py
+          - src/praxis/storage/state_store.py
+        symbol: Projector.project_incremental
+      - organ: memory
+        code: '4. patches = distiller.run() + skill_curator.run()'
+        explain: Distiller 从 L2 原始记录提炼 L3 PersonalWiki 长期知识补丁；SkillCurator 基于执行遥测产出技能进化提案。
+        files:
+          - src/praxis/memory/distiller.py
+          - src/praxis/memory/skill_curator.py
+        symbol: Distiller.run_distill
+      - organ: foundation
+        code: '5. if tier1_low_risk: auto_apply_and_report(); else: queue_ticket()'
+        explain: Tier 0 物理硬禁；Tier 1 高可信局部可逆微调自治生效并写入快照简报；Tier 2 涉及 Wiki、核心 Role、高风险或带污点变更一律走 HMAC 审批门。
+        files:
+          - src/praxis/gatekeeper/skill_patcher.py
+          - src/praxis/gatekeeper/wiki_patcher.py
+          - src/praxis/gatekeeper/approvals.py
+        symbol: classify_skill_patch_tier
+        guard: 三层治理分级审批
+
+storage_layers:
+  - id: l2_log
+    tier: L2
+    layer: L2 · 不可变事件流水（WAL）
+    location: PersonalLog/（纯文本 JSONL / Markdown + Git）
+    access: 所有有效事实只追加、不覆写；经敏感信息守卫与原子写落盘
+    purpose: 承接对话草稿、EpochDigest 摘要、外部 Signal、Worker 归流与审批审计记录，是全系统唯一不可变事实底账。
+    writers:
+      - brain/chat
+      - brain/sources
+      - workers/runner
+      - foundation/gatekeeper
+    readers:
+      - memory/projector
+      - memory/distiller
+      - memory/index_db
+      - brain/chat
+    trust_boundary: 按来源精确标注 owner / derived / external_untrusted；只追加防篡改，带秘密正则拦写。
+  - id: l1_state
+    tier: L1
+    layer: L1 · 实时活跃黑板 & 运行态
+    location: ~/.praxis/（active-state.yaml、config.toml、models.toml、approvals.json、leases.json、secrets.dpapi.json）
+    access: 内核按原子写与 DPAPI / NTFS ACL 保护；高敏凭据与运行令牌绝不暴露给外部 Worker
+    purpose: 承接开机秒载的精简活跃状态、审批队列、JIT 租约、决策边界、设备配对记录、模型配置与加密密钥库。
+    writers:
+      - memory/projector
+      - foundation/gatekeeper
+      - shell/mobile
+      - brain/decisions
+    readers:
+      - memory/context_packer
+      - brain/chat
+      - brain/decisions
+      - shell/daemon
+      - foundation/models
+    trust_boundary: 本机宿主私域（owner 运行态）；审批与租约带 HMAC 防篡改签名，密钥由 DPAPI / .env 隔离。
+  - id: l3_wiki
+    tier: L3
+    layer: L3 · 长期认知真值
+    location: PersonalWiki/（纯文本 Markdown + Git，含 00-Me/ 私域）
+    access: 主脑严格只读；任何写入必须经 Distiller 生成补丁并由你 /approve 审批门放行
+    purpose: 沉淀你的人格原则、长期知识与方法论；与 Praxis 自身 Role/Skill 配置物理隔离，绝不反向污染。
+    writers:
+      - foundation/wiki_patcher
+    readers:
+      - memory/wiki_reader
+      - memory/context_packer
+      - brain/chat
+      - memory/distiller
+    trust_boundary: 最高主权真值区；00-Me/ 严禁注入外部 Worker，所有变更强制走 Tier 2 人工审批。
+  - id: derived_cache
+    tier: Cache
+    layer: Cache · 派生检索索引
+    location: PersonalLog/.cache/index.sqlite（SQLite FTS5 trigram，可随时销毁重建）
+    access: 由 LogStore 追加流增量 upsert 或一键全量 rebuild；绝非事实源
+    purpose: 为 L2 不可变事件流水提供中文 trigram 全文检索、时间半衰期加权排序与结构化 Signal 快速过滤。
+    writers:
+      - memory/index_db
+    readers:
+      - brain/chat
+      - brain/decisions
+      - brain/sources
+    trust_boundary: 纯派生缓存（.cache/）；检索命中保留原始 trust 权重降权（external_untrusted 权重 0.5）。
