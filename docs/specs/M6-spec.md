@@ -176,7 +176,7 @@ command = ["gh", "api", "notifications"]
 timeout_sec = 20
 default_action = "log_only"
 exclude_patterns = ["\\[bot\\]", "dependabot"]
-include_evaluate_patterns = ["@wangfengye", "review_requested", "assigned"]
+include_evaluate_patterns = ["@your-handle", "review_requested", "assigned"]
 
 [sources.release_watch]
 adapter = "worker"

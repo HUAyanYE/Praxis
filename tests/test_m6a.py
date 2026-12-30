@@ -255,7 +255,7 @@ def test_signal_blocks_owner_trust_and_applies_zero_llm_routing(tmp_path: Path) 
                 trust="external_untrusted",
                 default_action="log_only",
                 exclude_patterns=[r"\[bot\]", "dependabot"],
-                include_evaluate_patterns=["@wangfengye"],
+                include_evaluate_patterns=["@owner"],
             ),
         }
     )
@@ -333,7 +333,7 @@ def test_signal_blocks_owner_trust_and_applies_zero_llm_routing(tmp_path: Path) 
             ts=now + timedelta(minutes=4),
             trust="derived",  # Must be overwritten to external_untrusted by sources.toml!
             category="repo_activity",
-            title="Bug report @wangfengye",
+            title="Bug report @owner",
             summary="Crash with token sk-1234567890abcdefghijklmno in log",
             tags=["bug"],
         ),

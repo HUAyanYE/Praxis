@@ -5,9 +5,30 @@ build-backend = "hatchling.build"
 [project]
 name = "praxis"
 version = "0.1.0"
-description = "Personal Agent micro-kernel with sovereign Markdown/JSONL memory and deterministic reducer"
+description = "Local-first Personal Agent micro-kernel with sovereign Markdown/JSONL memory, deterministic security boundaries, pluggable peripherals, and zero-knowledge E2EE mobile relay"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = [
+    "personal-agent",
+    "ai-agent",
+    "micro-kernel",
+    "local-first",
+    "markdown",
+    "e2ee",
+    "sandbox",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Typing :: Typed",
+]
 dependencies = [
     "cryptography>=43.0.0",
     "httpx[socks]>=0.28.0",

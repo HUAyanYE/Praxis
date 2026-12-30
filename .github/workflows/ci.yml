@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-quality:
+    name: Python (Ruff · Pyright · ArchMap · Pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Verify living architecture map (zero drift & boundary rules)
+        run: uv run praxis map --check
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests
+
+      - name: Type-check with Pyright (strict)
+        run: uv run pyright src tests
+
+      - name: Run full test suite
+        run: uv run pytest
+
+  rust-relay:
+    name: Rust Relay (Check · Test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check relay-rs
+        run: cargo check --manifest-path relay-rs/Cargo.toml
+
+      - name: Test relay-rs
+        run: cargo test --manifest-path relay-rs/Cargo.toml

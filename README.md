@@ -1,64 +1,203 @@
-# Praxis — Personal Agent Micro-Kernel
+<div align="center">
 
-> **Praxis（实践闭环）**：以个人主权为原点、围绕**长期记忆与决策边界、可插拔信息源、可插拔执行器与「有用 × 必要」主动决策推荐**构建的轻量级 Personal Agent 微内核平台。
+# Praxis
+
+**A thin, local-first Personal Agent micro-kernel with sovereign plain-text memory, deterministic security boundaries, pluggable peripherals, and zero-knowledge E2EE mobile relay.**
+
+English | [简体中文](README.zh-CN.md)
+
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square)](pyproject.toml)
+[![Rust 2021](https://img.shields.io/badge/rust-relay--rs-DEA584?style=flat-square)](relay-rs/Cargo.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-15803D?style=flat-square)](LICENSE)
+[![Local-First](https://img.shields.io/badge/sovereignty-Markdown%20%2B%20Git-1C1917?style=flat-square)](docs/02-memory-and-log.md)
+
+</div>
 
 ---
 
-## 1. Praxis 解决的核心问题
+## Why Praxis?
 
-当前 AI 工具生态存在三组结构性错配：
-1. **记忆孤岛与主权丧失**：你在聊天软件、Coding CLI、笔记软件和各类外部工具间留下的上下文彼此割裂，且受制于厂商黑盒，换工具即归零，还容易被 AI 自激回声室污染；
-2. **强执行器“裸奔”与缺乏边界**：外部强执行工具默认带着宿主机全量权限与隐私数据运行，既不敢放手委派，又难以在执行完成后把过程和结果沉淀回个人长期记忆；
-3. **被动响应式工具 vs 噪音式提醒**：现有工具要么你不问就完全静止，要么全量转发外部消息制造噪音，缺少一个真正懂你长期原则与当前进度的中枢，在关键拐点给出**有用且必要**的行动决策建议。
+Most AI agent setups break down along three structural fault lines:
 
-**Praxis 的定位**：不重复造大厂的垂直执行器，也不内置任何重型运行时或平台 SDK；只构建最薄、100% 本地可控的**个人控制平面微内核**，让你的长期记忆、工作习惯与决策边界凌驾于所有可替换的工具之上。
+1. **Fragmented Memory & Vendor Lock-In**: Context scattered across chat apps, coding CLIs, and note tools resets whenever you switch models or tools—and opaque agent memory quickly degrades into self-reinforcing echo chambers.
+2. **Unsandboxed Execution**: Giving powerful coding or research agents unrestricted access to your host machine and private notes makes delegation unsafe, while keeping them isolated breaks memory continuity.
+3. **Passive Tools vs. Noisy Alerts**: Existing assistants either sit silent until prompted or spam raw notifications. Few combine long-term personal principles, live work state, and external signals to intervene only when an action is both **necessary** and **useful**.
+
+**Praxis** does not rebuild vertical coding agents or embed heavy runtimes. It builds the thinnest possible **100% locally owned personal control plane** so your memory, habits, and decision boundaries outlive any model or tool.
 
 ---
 
-## 2. 架构全景：轻量微内核 × 三类正交外设
+## Architecture at a Glance
+
+Praxis separates a lightweight kernel from **three orthogonal peripheral interfaces** (`Channel`, `Source`, `Executor`):
 
 ```text
-  [ Channel：双向交互控制端 ]   电脑端 CLI / 未来桌面或 WebUI / 手机端双向桥接
-               │                Owner 主权对话、接收决策卡并拍板、直连/中继对接 Worker
-               ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │                        Praxis 轻量微内核                             │
-  │  · 资产与认知边界面：PersonalLog(WAL) + L1 黑板 + PersonalWiki + 边界 │
-  │  · 主动决策推荐面：跨源融合 + 「必要 × 有用」双漏斗 + 反馈校准边界     │
-  │  · 安全与调度面：精细信任与污点追踪 + 最小权限编译 + 哈希锁审批门      │
-  └────────────▲─────────────────────────────────────┬──────────────────┘
-               │ 单向 Signal（Push / Pull + 前置降噪）│ 隔离派发 + 进度回流
-  [ Source：单向信息收集源 ]              [ Executor：可插拔执行器 ]
-  本地变化 / GitHub / 邮箱 / 手表...      MiMoCode等 CLI / 调研 / 脚本 / 容器...
+  [ Channel: Bidirectional Control ]   Desktop CLI/TUI · Android E2EE PWA (via Rust Relay)
+                 │                     Owner chat, full-duplex barge-in, /focus & /handoff
+                 ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │                        Praxis Thin Micro-Kernel                           │
+  │  · Sovereign Memory : L2 PersonalLog (WAL) → L1 Blackboard → L3 Wiki      │
+  │  · Proactive Loop   : Cross-source fusion + "Useful × Necessary" funnel   │
+  │  · Gatekeeper       : Monotonic taint tracking + HMAC approvals + JIT     │
+  │  · Model Plane      : OpenAI-Compat / Anthropic / Gemini / Ollama router  │
+  └──────────────▲────────────────────────────────────────┬───────────────────┘
+                 │ Unidirectional Signals (0-LLM pre-filter) │ Isolated dispatch + Exit Hook
+  [ Source: Read-Only Sensors ]                  [ Executor: Pluggable Workers ]
+  Local Git / Commands / Watchers                Isolated Git worktrees / Coding CLIs / Web
 ```
 
-五个核心能力支柱：
-1. **轻量微内核平台**：纯文本（Markdown / JSONL）+ Git 为唯一事实源，SQLite FTS 仅为可销毁重建的派生缓存，零重型常驻组件；
-2. **沉淀并理解个人主体**：不仅记录流水与长期知识，更从日常选择与驳回中持续校准你的工作习惯与决策边界；
-3. **可插拔执行器（`Executor`）**：统一能力建档、按领域策略编译最小权限、`worktree` 隔离交付，支持后台托管、电脑端本地直连（`Local Attach`）与跨端任务中继（`Task Relay`）；
-4. **可插拔信息收集源（`Source`）**：以统一只读信号协议接住一切输入（Push 投递 + Pull 增量拉取），入口层 0-LLM 确定性降噪，按来源精细标记信任级别；
-5. **主动决策推荐**：结合外部新信息、执行器进度与 L1 悬而未决事项，仅在满足**「必要（有拐点、超边界、有不作为代价）× 有用（跨源融合、可执行选项、直连执行）」**时前台触达。
+> **Interactive Living Architecture Manual**: Open [`docs/architecture-map.html`](docs/architecture-map.html) offline (or run `praxis map --open`) to inspect the live AST-verified SVG topology, instant symbol/interface locator (563+ symbols across 95 tracked files), runtime lifelines, and cross-layer dependency audit matrix.
 
 ---
 
-## 3. 明确的非目标（Non-Goals）
+## Core Capabilities
 
-- **不内置重型运行时与平台 SDK**：不在内核中塞入 Docker、Chromium/Playwright、本地向量数据库、常驻重守护进程或特定 IM/邮箱 SDK，均以外设适配接入；
-- **不做无差别噪音提醒器**：绝不把未经交叉判断的原始邮件、通知或正常体征数据直接弹窗打扰用户；
-- **不养拟人化多角色常驻团队**：主控基座人格永久唯一，专家角色统一以临时 `Ephemeral Worker` 按需挂载、用完即毁；
-- **不以黑盒数据库为唯一事实源**：你的全部个人资产必须随时可用普通编辑器和 Git 直接阅读、备份与迁移。
+- **Sovereign Three-Tier Memory (`L2 → L1 → L3`)**:
+  - **L2 (`PersonalLog/`)**: Append-only Markdown/JSONL Write-Ahead Log (WAL) with ULIDs and source trust tags; SQLite FTS5 (`.cache/index.sqlite`) is strictly a rebuildable derived cache.
+  - **L1 (`active-state.yaml`)**: Lightweight working blackboard automatically flushed on 30-minute idle or day rollover for instant cold-start context.
+  - **L3 (`PersonalWiki/`)**: Read-only long-term knowledge and personal principles (`00-Me/`), updated only via distilled patches approved through `Gatekeeper`.
+- **Zero-Port C/S Daemon & Full-Duplex Barge-In**:
+  - Single-instance background daemon communicating over role-authenticated Windows Named Pipes / Unix domain sockets (`AF_UNIX`), supporting mid-stream cancellation/redirection and seamless `/handoff` between desktop CLI and mobile PWA.
+- **Zero-Knowledge E2EE Mobile PWA (`relay-rs/` + `pwa/`)**:
+  - Single ~5 MB Rust binary serving an installable Android WebCrypto PWA and a stateless ciphertext-only WebSocket relay (P-256 ECDSA pairing + ephemeral ECDH/HKDF + AES-256-GCM). The server never sees plaintext, diffs, or API keys.
+- **Pluggable Model Plane**:
+  - Native adapters for **OpenAI-Compatible**, **Anthropic**, **Gemini**, and **Ollama** with per-role routing (`chat`, `projector`, `distiller`), Keep-Alive pooling, `extra_body` pass-through, local model auto-discovery, and DPAPI/ACL secret isolation.
+- **Isolated Workers & Deterministic `Gatekeeper`**:
+  - Write-capable tasks run inside isolated `git worktree` sandboxes (`praxis/<task_id>` branches) with stripped environments and zero `00-Me/` private context leakage.
+  - Monotonic `external_untrusted` taint tracking, HMAC-signed approval tickets, verifiable Just-in-Time (JIT) capability leases, and 3-tier skill evolution governance.
+- **Proactive Signals & "Useful × Necessary" Decision Cards**:
+  - Pluggable read-only `Source` pipeline with 0-LLM deterministic noise filtering; surfaces discrete, actionable `DecisionCard`s only at real inflection points and calibrates your autonomy boundary from feedback.
+
+### Explicit Non-Goals
+
+- **No heavy runtimes in the kernel**: No Docker, headless browsers, embedded vector DBs, local model weights, or SaaS SDKs inside core.
+- **No noisy notification forwarding**: Raw emails, pings, or routine metrics never interrupt you without cross-source inflection judgment.
+- **No black-box primary storage**: Every durable fact remains plain text under Git.
 
 ---
 
-## 4. 文档索引
+## Quickstart
 
-| 文档 | 核心内容 |
+### Prerequisites
+
+- **Python 3.12+**
+- [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`
+- **Git** (for `PersonalWiki` / `PersonalLog` and isolated `worktree` workers)
+- *(Optional)* **Rust stable** to build the self-hosted zero-knowledge mobile relay (`relay-rs/`)
+
+### 1. Install
+
+```bash
+git clone <your-repo-url> Praxis
+cd Praxis
+
+# Recommended (with uv)
+uv sync
+
+# Or with pip
+python -m venv .venv
+# Windows: .venv\Scripts\activate  |  macOS/Linux: source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+### 2. Initialize Your Local Sovereign Workspace
+
+```bash
+uv run praxis init
+```
+
+This scaffolds `~/.praxis/` (`config.toml`, `models.toml`, `.env` template) along with your plain-text `PersonalLog/` and `PersonalWiki/` directories.
+
+### 3. Configure Models & Secrets
+
+```bash
+# Discover local Ollama / LM Studio models automatically
+uv run praxis model discover
+
+# Or add a cloud model profile and store its API key securely
+uv run praxis model add
+uv run praxis secret set <ENV_VAR_NAME>
+
+# Verify connectivity
+uv run praxis model list
+uv run praxis model test
+```
+
+### 4. Start the Daemon & Chat
+
+```bash
+# Start the background zero-port kernel daemon
+uv run praxis start
+
+# Attach the interactive console (full-duplex streaming & slash commands)
+uv run praxis
+
+# Check system, memory, worker, and decision status
+uv run praxis status
+```
+
+### 5. Open the Living Architecture Manual
+
+```bash
+uv run praxis map --open
+```
+
+---
+
+## Essential CLI Reference
+
+| Category | Commands |
 | :--- | :--- |
-| [01-architecture.md](docs/01-architecture.md) | 架构总纲：五大核心定位、四对底层矛盾、微内核 × 三类正交外设（`Channel`/`Source`/`Executor`）、「有用 × 必要」主动决策与外紧内松三层治理 |
-| [02-memory-and-log.md](docs/02-memory-and-log.md) | 流式记忆与 Log 引擎：无会话连续流 × 隐式 Epoch 轮换、分片 JSONL + ULID + Trust 分级、Log→L1 增量投影算子与双轨校准 |
-| [03-harness-and-workers.md](docs/03-harness-and-workers.md) | 执行器与 Harness 契约：Skill × 确定性脚本边界、双态 Ephemeral Worker、极简双线熔断与瓶颈诊断、个人回归 Eval |
-| [04-roadmap-and-tradeoffs.md](docs/04-roadmap-and-tradeoffs.md) | 工程落地方针：内核自建 vs 基建借壳、Python 3.12+ 轻量技术栈选型与关键架构权衡 |
-| [05-implementation-plan.md](docs/05-implementation-plan.md) | 工程落地施工图：本地三域物理布局、源码模块边界与 M1–M5 阶段验收标准 |
-| [M1-M2-spec.md](docs/specs/M1-M2-spec.md) | M1 & M2 规格书：LogEvent WAL、FTS5、只读 WikiReader、异步 Projector/Reducer 与主交互流 |
-| [M3-M4-spec.md](docs/specs/M3-M4-spec.md) | M3 & M4 规格书：审批门与污点追踪、Wiki 乐观锁补丁、离线蒸馏、双态 Worker、物理沙箱与 Exit Hook |
-| [M5-spec.md](docs/specs/M5-spec.md) | M5 规格书：外部执行器能力注册与适配器分层、`spaces.toml` 策略派发、Worktree 交付闭环与三层 Skill 自进化 |
+| **Lifecycle & Console** | `praxis start` · `praxis stop` · `praxis restart` · `praxis logs` · `praxis` (attach) · `praxis --standalone` · `praxis status` |
+| **Memory & Knowledge** | `praxis log` · `praxis search <q>` · `praxis project` · `praxis distill` · `praxis rebuild-l1` · `praxis index rebuild` |
+| **Approvals & Governance** | `praxis approvals` · `praxis approve <id>` · `praxis reject <id>` · `praxis revise <id>` |
+| **Workers & Worktrees** | `praxis run` · `praxis attach` · `praxis web` · `praxis red-team` · `praxis worktree list\|diff\|followup\|merge\|clean` · `praxis backend list\|register\|verify` |
+| **Sources & Decisions** | `praxis source list` · `praxis sync` · `praxis signals` · `praxis decisions` · `praxis decide` · `praxis boundary list\|focus\|unmute` |
+| **Models & Secrets** | `praxis model list\|add\|use\|test\|discover\|remove` · `praxis secret set\|list\|delete` |
+| **Mobile E2EE Relay** | `praxis device pair` · `praxis device list` · `praxis device revoke` · `praxis gateway run` (see [`relay-rs/README.md`](relay-rs/README.md)) |
+| **Skills & Architecture Map** | `praxis skill list\|learn\|curate\|pin\|lock\|ledger\|rollback` · `praxis map --check --build --open` |
+
+---
+
+## Mobile E2EE PWA Deployment
+
+To access your desktop Praxis kernel securely from Android Chrome (with full-duplex barge-in, decision cards, and `/handoff` worker relay):
+
+1. Build and deploy the ~5 MB single-binary Rust relay on a Linux VPS following **[`relay-rs/README.md`](relay-rs/README.md)** (includes `Caddyfile.example`, `nginx.conf.example`, and `praxis-relay.service`).
+2. Configure `[mobile]` in `~/.praxis/config.toml` and store `PRAXIS_RELAY_HOST_TOKEN`.
+3. Run `praxis device pair --name android` and open the pairing link in Android Chrome -> **Add to Home screen**.
+
+---
+
+## Documentation Index
+
+| Document | Scope |
+| :--- | :--- |
+| [docs/architecture-map.html](docs/architecture-map.html) | **Living Architecture Manual** (offline interactive SVG topology, interface/symbol locator, lifelines, storage & cross-layer audit) |
+| [docs/architecture-map.yaml](docs/architecture-map.yaml) | Declarative v2 architecture manifest, AST symbol anchors & boundary rules |
+| [docs/01-architecture.md](docs/01-architecture.md) | Master architecture: micro-kernel × orthogonal peripherals, proactive decision funnel, 3-tier governance |
+| [docs/02-memory-and-log.md](docs/02-memory-and-log.md) | Continuous-stream memory, implicit Epoch rollover, WAL/FTS5, L1 incremental projection |
+| [docs/03-harness-and-workers.md](docs/03-harness-and-workers.md) | Worker harness contracts, skills vs. deterministic scripts, dual-mode ephemeral workers |
+| [docs/04-roadmap-and-tradeoffs.md](docs/04-roadmap-and-tradeoffs.md) | Engineering tradeoffs, build-vs-borrow philosophy, lightweight Python 3.12+ stack |
+| [docs/05-implementation-plan.md](docs/05-implementation-plan.md) | Physical 3-domain layout, module boundaries, milestone acceptance criteria |
+| [docs/specs/](docs/specs/) | Detailed milestone specifications (`M1-M2`, `M3-M4`, `M5`, `M6`) |
+| [relay-rs/README.md](relay-rs/README.md) | Zero-knowledge E2EE Rust relay + embedded PWA build & VPS deployment guide |
+| [SECURITY.md](SECURITY.md) | Threat model, cryptographic & sandbox guarantees, vulnerability disclosure |
+
+---
+
+## Development & Quality Gates
+
+```bash
+uv run praxis map --check --build   # Verify zero architecture drift & rebuild offline map
+uv run ruff check src tests         # Lint
+uv run pyright src tests            # Strict static type checking
+uv run pytest                       # Full test suite (158+ tests)
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and architectural invariants.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

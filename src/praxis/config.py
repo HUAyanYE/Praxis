@@ -199,7 +199,7 @@ def _default_worker_backends() -> dict[str, ExternalBackendConfig]:
             adapter="mimocode",
             executable="wsl.exe",
             detached_args=[
-                "/home/wangfengye/.mimocode/bin/mimo",
+                "mimo",
                 "run",
                 "-m",
                 "xiaomi/mimo-v2.6-flash",
@@ -209,7 +209,7 @@ def _default_worker_backends() -> dict[str, ExternalBackendConfig]:
                 "{prompt}",
             ],
             interactive_args=[
-                "/home/wangfengye/.mimocode/bin/mimo",
+                "mimo",
                 "-m",
                 "xiaomi/mimo-v2.6-flash",
                 "--trust",
@@ -531,8 +531,9 @@ allow = [
 [workers.backends.mimocode]
 adapter = "mimocode"
 executable = "wsl.exe"
+# Replace "mimo" with an absolute WSL path (e.g. "/home/<user>/.mimocode/bin/mimo") if not on PATH
 detached_args = [
-  "/home/wangfengye/.mimocode/bin/mimo",
+  "mimo",
   "run",
   "-m",
   "xiaomi/mimo-v2.6-flash",
@@ -542,7 +543,7 @@ detached_args = [
   "{{prompt}}",
 ]
 interactive_args = [
-  "/home/wangfengye/.mimocode/bin/mimo",
+  "mimo",
   "-m",
   "xiaomi/mimo-v2.6-flash",
   "--trust",
