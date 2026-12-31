@@ -1316,7 +1316,7 @@
   <div class="page-shell">
     <header class="masthead">
       <div class="masthead-top">
-        <span class="kicker">Live Scan: 89 Python + 6 Rust/PWA files (39,983 LOC · 563 symbols) → 5 Organs · 4 Flows</span>
+        <span class="kicker">Live Scan: 89 Python + 6 Rust/PWA files (40,004 LOC · 563 symbols) → 5 Organs · 4 Flows</span>
         <div class="utility-bar no-print">
           <button type="button" class="btn" id="btn-quick-search" title="跳转到接口与实现索引 (快捷键 /)">
             <span>检索组件 / 接口 / 符号</span>
@@ -1512,7 +1512,7 @@
     "lifelines": 4,
     "python_files": 89,
     "aux_files": 6,
-    "total_lines": 39983,
+    "total_lines": 40004,
     "public_symbols": 563,
     "interfaces": 25,
     "audit_forbidden_violations": 0,
@@ -1559,7 +1559,7 @@
           "kind": "guard",
           "file": "src/praxis/runtime/transport.py",
           "symbol": "AsyncIpcServer",
-          "line": 238,
+          "line": 259,
           "summary": "本机命名管道 / Unix Socket 异步 IPC 服务端，执行角色级令牌鉴权。"
         },
         {
@@ -1622,7 +1622,7 @@
       "stats": {
         "python_files": 15,
         "aux_files": 6,
-        "total_lines": 15090,
+        "total_lines": 15111,
         "public_symbols": 170,
         "depends_on": {
           "brain": 5,
@@ -3562,7 +3562,7 @@
         },
         {
           "path": "src/praxis/runtime/transport.py",
-          "lines": 388,
+          "lines": 409,
           "summary": "Zero-port local IPC transport: Windows Named Pipe (`AF_PIPE`) & POSIX `AF_UNIX`.",
           "group": "常驻守护进程与 IPC",
           "imports_internal": [
@@ -3607,41 +3607,41 @@
             {
               "name": "terminate_process",
               "kind": "function",
-              "line": 135,
+              "line": 156,
               "summary": "Force-terminate a stuck daemon PID only after verifying PID creation time.",
               "methods": []
             },
             {
               "name": "IpcDisconnectedError",
               "kind": "class",
-              "line": 165,
+              "line": 186,
               "summary": "Raised when the local IPC pipe/socket closes or is unavailable.",
               "methods": []
             },
             {
               "name": "AsyncIpcConnection",
               "kind": "class",
-              "line": 169,
+              "line": 190,
               "summary": "Async full-duplex JSON-only wrapper over a `multiprocessing.connection.Connection`.",
               "methods": [
                 {
                   "name": "closed",
-                  "line": 178,
+                  "line": 199,
                   "summary": ""
                 },
                 {
                   "name": "send_model",
-                  "line": 195,
+                  "line": 216,
                   "summary": ""
                 },
                 {
                   "name": "recv_model",
-                  "line": 218,
+                  "line": 239,
                   "summary": ""
                 },
                 {
                   "name": "close",
-                  "line": 230,
+                  "line": 251,
                   "summary": ""
                 }
               ]
@@ -3649,17 +3649,17 @@
             {
               "name": "AsyncIpcServer",
               "kind": "class",
-              "line": 238,
+              "line": 259,
               "summary": "Asyncio-integrated zero-port IPC server (Windows Named Pipe / POSIX AF_UNIX).",
               "methods": [
                 {
                   "name": "start",
-                  "line": 259,
+                  "line": 280,
                   "summary": ""
                 },
                 {
                   "name": "stop",
-                  "line": 322,
+                  "line": 343,
                   "summary": ""
                 }
               ]
@@ -3667,7 +3667,7 @@
             {
               "name": "connect_ipc",
               "kind": "function",
-              "line": 359,
+              "line": 380,
               "summary": "Connect to a running Praxis Kernel Daemon over Named Pipe / AF_UNIX with HMAC auth.",
               "methods": []
             }

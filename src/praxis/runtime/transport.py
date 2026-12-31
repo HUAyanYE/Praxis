@@ -116,6 +116,27 @@ def is_process_alive(pid: int, *, expected_create_time: int | None = None) -> bo
         except Exception:
             return False
     else:
+        # Zombies (exited but not yet reaped) still satisfy os.kill(pid, 0); probe the
+        # real process state so a zombie counts as dead and stop loops can finish.
+        if os.path.isdir("/proc"):
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError:
+                return False
+            rparen = stat_text.rfind(")")
+            if rparen >= 0:
+                fields = stat_text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+        else:
+            # No /proc (e.g. macOS): best-effort reap of our own zombie children.
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                    return False
+            except OSError:
+                pass
         try:
             os.kill(pid, 0)
         except ProcessLookupError:

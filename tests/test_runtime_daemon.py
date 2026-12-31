@@ -478,6 +478,30 @@ def test_h4_pid_recycle_protection() -> None:
         assert terminate_process(my_pid, expected_create_time=ct + 999_999) is False
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.fork is POSIX-only")
+def test_is_process_alive_rejects_zombie_children() -> None:
+    import contextlib
+    import os
+    import time
+
+    assert is_process_alive(os.getpid()) is True
+
+    child = os.fork()
+    if child == 0:
+        os._exit(0)
+    try:
+        # The child exits immediately but stays a zombie until reaped; poll briefly
+        # so the assertion cannot race the child's exit scheduling.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and is_process_alive(child):
+            time.sleep(0.01)
+        assert is_process_alive(child) is False
+    finally:
+        # On the /proc-less waitpid path the zombie may already have been reaped.
+        with contextlib.suppress(OSError):
+            os.waitpid(child, 0)
+
+
 @pytest.mark.asyncio
 async def test_handoff_transfers_focus_bg_task_and_sanitizes_for_mobile(tmp_path: Path) -> None:
     import subprocess
